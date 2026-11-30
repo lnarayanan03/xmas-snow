@@ -15,7 +15,7 @@ const WIN_AREA_H = 44;         // drawing room above a window's top edge (plow)
 const GROUND_AREA_H = 64;      // drawing room at the bottom of the screen (plow)
 const WIN_MAX = 6;             // deepest snow on a window, px: a fine dusting
 const GROUND_MAX = 12;         // deepest snow on the ground, px
-const MAX_CHUNKS = 40;
+const MAX_CHUNKS = 60;
 
 // Snow is fine dust: barely-there specks you notice only when you look.
 // [speck count, landing mass, wind strength] per intensity
@@ -207,6 +207,7 @@ export class SnowScene {
         this._windows = new Map();   // window id -> { surface, rect }
         this._chunks = [];
         this._gifts = [];
+        this._falling = [];     // snow layers whose window just vanished
 
         // Layer over the windows, under the top bar, menus and notifications.
         this._layer = new Clutter.Actor({ reactive: false, x: mon.x, y: mon.y, width: mon.width, height: mon.height });
@@ -318,6 +319,38 @@ export class SnowScene {
             this.dropGift(f.x + (f.dir > 0 ? 8 : this._sleighW - 16) * this._sleighS, y + this._panelH * 0.7);
         }
         if (f.dir > 0 ? f.x >= f.end : f.x <= f.end) this._endFlight();
+    }
+
+    // ---------- a window's snow dropping when the window vanishes ----------
+
+    _stepFalling(dt) {
+        for (let i = this._falling.length - 1; i >= 0; i--) {
+            const fl = this._falling[i], s = fl.s;
+            fl.vy = Math.min(1400, fl.vy + 1100 * dt);
+            s.top += fl.vy * dt;
+            s.area.set_position(s.x0, Math.round(s.top - s.areaH));
+            // a few crumbs tear loose on the way down
+            fl.crumbIn -= dt;
+            if (fl.crumbIn <= 0) {
+                fl.crumbIn = 0.05;
+                const b = Math.floor(Math.random() * s.h.length);
+                if (s.vis[b] && s.h[b] > 0.8)
+                    this._chunk(s.x0 + b * BIN, s.top - s.h[b], (Math.random() - 0.5) * 30, fl.vy * 0.7, 2);
+            }
+            const mid = s.x0 + s.width / 2;
+            const floor = this._H - Math.max(0, this._ground.heightAt(mid));
+            if (s.top < floor) continue;
+            // thump: the snow joins the pile at the bottom with a puff
+            for (let b = 0; b < s.h.length; b++) {
+                if (!s.vis[b] || s.h[b] < 0.2) continue;
+                const x = s.x0 + b * BIN + BIN / 2;
+                if (x >= 0 && x < this._W) this._ground.deposit(x, s.h[b] * 0.8);
+                if (s.h[b] > 1 && Math.random() < 0.12)
+                    this._chunk(x, floor - 2, (Math.random() - 0.5) * 90, -60 - Math.random() * 110, 2 + Math.random() * 1.5);
+            }
+            s.destroy();
+            this._falling.splice(i, 1);
+        }
     }
 
     // ---------- presents ----------
@@ -434,6 +467,12 @@ export class SnowScene {
             wins.push({ w, rect: w.get_frame_rect() });   // bottom -> top stacking
         }
 
+        // windows that still exist (on any workspace, not minimized)
+        const alive = new Set();
+        for (const actor of global.get_window_actors()) {
+            const w = actor.meta_window;
+            if (w && !w.minimized) alive.add(w.get_id());
+        }
         const seen = new Set();
         wins.forEach((info, idx) => {
             const { w, rect } = info;
@@ -480,9 +519,14 @@ export class SnowScene {
         for (const [id, rec] of this._windows) {
             if (seen.has(id)) continue;
             if (rec.surface.plow) this._endPlow();
-            this._shakeOff(rec.surface);
-            rec.surface.destroy();
             this._windows.delete(id);
+            if (!alive.has(id) && !this._hidden) {
+                // closed or minimized: the house is gone, its snowy roof drops
+                this._falling.push({ s: rec.surface, vy: 0, crumbIn: 0 });
+            } else {
+                this._shakeOff(rec.surface);
+                rec.surface.destroy();
+            }
         }
         // surfaces of higher windows win the landing test
         this._surfaces = [...this._windows.values()].map(r => r.surface)
@@ -734,6 +778,7 @@ export class SnowScene {
         }
         if (this._deco.visible) this._stepFlight(dt);
         this._stepGifts(dt);
+        this._stepFalling(dt);
         if (this._hidden) return;
 
         this._refreshIn -= dt;
@@ -863,6 +908,8 @@ export class SnowScene {
         for (const [obj, id] of this._sigs) obj.disconnect(id);
         this._sigs = [];
         for (const rec of this._windows.values()) rec.surface.destroy();
+        for (const fl of this._falling) fl.s.destroy();
+        this._falling = [];
         this._windows.clear();
         this._ground.destroy();
         this._deco.destroy();

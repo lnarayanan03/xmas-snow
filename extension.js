@@ -125,7 +125,7 @@ export default class XmasSnowExtension extends Extension {
     // Headless self-test: screenshots at a few moments, then a 'done' file.
     _runTest(dir) {
         const shots = [[5, 'reindeer'], [7, 'gift'], [10, 'snow'], [13, 'push'], [15, 'dig1'], [16.2, 'dig2'],
-            [17.4, 'dig3'], [20, 'leave'], [26, 'gdig1'], [27.3, 'gdig2'], [31, 'after']];
+            [17.4, 'dig3'], [20, 'leave'], [26, 'gdig1'], [27.3, 'gdig2'], [29.45, 'drop1'], [30.0, 'drop2'], [30.6, 'drop3'], [31.6, 'after']];
         let placed = false;
         const t0 = GLib.get_monotonic_time();
         const shooter = new Shell.Screenshot();
@@ -153,6 +153,12 @@ export default class XmasSnowExtension extends Extension {
                     x.segments().some(g => g[0] === 0 && g[1] < x.h.length));
                 if (part) sc.sendPlow(part, part.segments().find(g => g[0] === 0));
                 else sc.sendPlowToWindow();
+            }
+            if (step === 2 && t > 29 && sc) {
+                step = 3;
+                // close the Terminal: the snow on it should drop to the bottom
+                for (const a of global.get_window_actors())
+                    if (a.meta_window.get_title() === 'Terminal') a.meta_window.delete(global.get_current_time());
             }
             if (step === 1 && t > 23 && sc) {
                 step = 2;
