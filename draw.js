@@ -261,71 +261,115 @@ export function drawPlow(cr, x, baseY, dir, s, t, mound, lift = 0, tip = 0, load
     cr.moveTo(18, -8); cr.lineTo(31, -10 - up);
     cr.stroke();
 
-    // body
-    const body = new Cairo.LinearGradient(0, -26, 0, -4);
-    body.addColorStopRGBA(0, 1.0, 0.55, 0.12, 1);
-    body.addColorStopRGBA(1, 0.85, 0.32, 0.05, 1);
-    cr.setSource(body);
-    roundRect(cr, -30, -18, 50, 14, 3);
+    // ---- a work truck, facing right: hood + tall cab up front, dump bed behind ----
+    const orange = new Cairo.LinearGradient(0, -40, 0, -4);
+    orange.addColorStopRGBA(0, 1.0, 0.56, 0.12, 1);
+    orange.addColorStopRGBA(1, 0.84, 0.32, 0.05, 1);
+    const steel = [0.32, 0.33, 0.36];
+
+    // chassis rail + front bumper
+    cr.setSourceRGBA(0.16, 0.16, 0.18, 1);
+    cr.rectangle(-46, -10, 72, 4);
     cr.fill();
-    // cab
-    cr.setSource(body);
-    roundRect(cr, -24, -34, 24, 18, 3);
-    cr.fill();
-    cr.setSourceRGBA(0.62, 0.85, 1, 0.95);
-    roundRect(cr, -20, -31, 9, 10, 1.5);
-    cr.fill();
-    roundRect(cr, -9, -31, 7, 10, 1.5);
-    cr.fill();
-    // stripe
-    cr.setSourceRGBA(0.15, 0.15, 0.18, 1);
-    cr.rectangle(-30, -11, 50, 2.5);
+    cr.setSourceRGBA(...steel, 1);
+    cr.rectangle(22, -12, 6, 6);
     cr.fill();
 
-    // beacon on the roof
+    // dump bed (grey steel, ribbed) with a little snow on top
+    const bed = new Cairo.LinearGradient(0, -30, 0, -10);
+    bed.addColorStopRGBA(0, 0.62, 0.64, 0.68, 1);
+    bed.addColorStopRGBA(1, 0.42, 0.44, 0.48, 1);
+    cr.setSource(bed);
+    cr.moveTo(-47, -30); cr.lineTo(-9, -30); cr.lineTo(-9, -10); cr.lineTo(-44, -10);
+    cr.closePath();
+    cr.fill();
+    cr.setSourceRGBA(0.3, 0.31, 0.34, 1);
+    cr.setLineWidth(1);
+    for (const rx of [-40, -32, -24, -16]) { cr.moveTo(rx, -29); cr.lineTo(rx, -11); }
+    cr.stroke();
+    cr.setSourceRGBA(0.97, 0.98, 1, 0.95);
+    cr.moveTo(-47, -30);
+    cr.curveTo(-40, -34, -20, -33, -9, -30);
+    cr.closePath();
+    cr.fill();
+
+    // cab: tall box with a big side window
+    cr.setSource(orange);
+    roundRect(cr, -7, -40, 19, 31, 2.5);
+    cr.fill();
+    // hood sloping down to the grille
+    cr.moveTo(11, -26); cr.lineTo(22, -24); cr.lineTo(25, -21);
+    cr.lineTo(25, -10); cr.lineTo(11, -10);
+    cr.closePath();
+    cr.fill();
+    cr.setSourceRGBA(0.62, 0.85, 1, 0.95);
+    roundRect(cr, -3, -37, 12, 11, 1.5);
+    cr.fill();
+    cr.setSourceRGBA(1, 1, 1, 0.35);           // glint
+    cr.moveTo(-1, -36); cr.lineTo(3, -36); cr.lineTo(-1, -29); cr.closePath();
+    cr.fill();
+    // door line, handle, grille, headlight
+    cr.setSourceRGBA(0.55, 0.2, 0.03, 0.8);
+    cr.setLineWidth(0.8);
+    cr.moveTo(10, -24); cr.lineTo(10, -11);
+    cr.stroke();
+    cr.rectangle(5, -22, 3, 1.2);
+    cr.fill();
+    cr.setSourceRGBA(0.2, 0.2, 0.22, 1);
+    cr.rectangle(23, -20, 2, 8);
+    cr.fill();
+    cr.setSourceRGBA(1, 0.95, 0.7, 1);
+    cr.rectangle(21.5, -21, 3, 2.5);
+    cr.fill();
+    // black stripe along the cab
+    cr.setSourceRGBA(0.15, 0.15, 0.18, 1);
+    cr.rectangle(-7, -16, 32, 2);
+    cr.fill();
+
+    // beacon on the cab roof
     const on = Math.sin(t * 9) > 0;
     cr.setSourceRGBA(0.3, 0.3, 0.3, 1);
-    cr.rectangle(-15, -36, 6, 2);
+    cr.rectangle(-1, -42, 7, 2);
     cr.fill();
     cr.setSourceRGBA(1, on ? 0.75 : 0.45, 0.1, 1);
-    cr.arc(-12, -38, 3, Math.PI, 0);
+    cr.arc(2.5, -43, 3, Math.PI, 0);
     cr.fill();
     if (on) {
-        const g = new Cairo.RadialGradient(-12, -38, 0, -12, -38, 16);
+        const g = new Cairo.RadialGradient(2.5, -43, 0, 2.5, -43, 16);
         g.addColorStopRGBA(0, 1, 0.75, 0.1, 0.55);
         g.addColorStopRGBA(1, 1, 0.75, 0.1, 0);
         cr.setSource(g);
-        cr.arc(-12, -38, 16, 0, TAU);
+        cr.arc(2.5, -43, 16, 0, TAU);
         cr.fill();
     }
 
-    // wheels (spinning spokes)
-    for (const wx of [-20, 10]) {
+    // wheels: tandem rear axle under the bed, one up front (spinning spokes)
+    for (const wx of [-38, -24, 15]) {
         cr.setSourceRGBA(0.1, 0.1, 0.12, 1);
-        cr.arc(wx, -5, 6, 0, TAU);
+        cr.arc(wx, -5, 6.5, 0, TAU);
         cr.fill();
         cr.setSourceRGBA(0.6, 0.6, 0.65, 1);
-        cr.arc(wx, -5, 2.6, 0, TAU);
+        cr.arc(wx, -5, 2.8, 0, TAU);
         cr.fill();
         cr.setSourceRGBA(0.35, 0.35, 0.4, 1);
         cr.setLineWidth(1);
         const a = t * 10;
         for (let k = 0; k < 3; k++) {
             cr.moveTo(wx, -5);
-            cr.lineTo(wx + Math.cos(a + k * 2.1) * 5, -5 + Math.sin(a + k * 2.1) * 5);
+            cr.lineTo(wx + Math.cos(a + k * 2.1) * 5.5, -5 + Math.sin(a + k * 2.1) * 5.5);
         }
         cr.stroke();
     }
 
-    // exhaust puffs
+    // exhaust stack behind the cab, with puffs
     for (let k = 0; k < 3; k++) {
         const ph = (t * 1.3 + k / 3) % 1;
         cr.setSourceRGBA(0.75, 0.75, 0.8, 0.35 * (1 - ph));
-        cr.arc(-28 - ph * 14, -36 - ph * 12, 2 + ph * 5, 0, TAU);
+        cr.arc(-10 - ph * 14, -46 - ph * 12, 2 + ph * 5, 0, TAU);
         cr.fill();
     }
     cr.setSourceRGBA(0.25, 0.25, 0.28, 1);
-    cr.rectangle(-28, -36, 3, 18);
+    cr.rectangle(-11, -46, 2.5, 20);
     cr.fill();
     cr.restore();
 }
