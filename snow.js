@@ -527,7 +527,12 @@ export class SnowScene {
         const openL = seg[0] === 0, openR = seg[1] === n;
         let dir;
         if (openL !== openR) dir = openR ? 1 : -1;      // push out the open side
-        else dir = Math.random() < 0.5 ? 1 : -1;
+        else {
+            // both ends free (the ground, or an uncovered window): take turns,
+            // one trip from the left, the next from the right
+            this._plowSide = -(this._plowSide ?? (Math.random() < 0.5 ? 1 : -1));
+            dir = this._plowSide;
+        }
         const hide = 64 * scale;                            // fully behind a covered edge
         const pos = (edge, open) => {
             if (ground) return edge === 'L' ? A - 70 : B + 70;
@@ -774,7 +779,7 @@ export class SnowScene {
         this._sinceGroundPlow += dt * this._fast;
         this._sinceWinPlow += dt * this._fast;
         if (!this._plow) {
-            if (this._sinceGroundPlow > 90 && this._ground.mean > 6)
+            if (this._sinceGroundPlow > 60 && this._ground.mean > 2.5)
                 this.sendPlow(this._ground);
             else if (this._sinceWinPlow > 45) {
                 // the deepest exposed stretch of any window
