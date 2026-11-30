@@ -1,0 +1,147 @@
+// Let It Snow — a Christmas overlay for GNOME Shell.
+
+import GObject from 'gi://GObject';
+import GLib from 'gi://GLib';
+import Gio from 'gi://Gio';
+import Shell from 'gi://Shell';
+import * as Main from 'resource:///org/gnome/shell/ui/main.js';
+import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import { QuickMenuToggle, SystemIndicator } from 'resource:///org/gnome/shell/ui/quickSettings.js';
+import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
+
+import { SnowScene } from './snow.js';
+
+const LEVELS = ['Flurries', 'Snowfall', 'Buffalo lake-effect'];
+
+const SnowToggle = GObject.registerClass(
+class SnowToggle extends QuickMenuToggle {
+    _init(ext) {
+        super._init({ title: 'Let it snow', iconName: 'weather-snow-symbolic', toggleMode: true });
+        this._settings = ext._settings;
+        this._settings.bind('enabled', this, 'checked', Gio.SettingsBindFlags.DEFAULT);
+        this.menu.setHeader('weather-snow-symbolic', 'Let it snow', 'How much snow?');
+
+        this._items = LEVELS.map((name, i) => {
+            const item = new PopupMenu.PopupMenuItem(name);
+            item.connect('activate', () => {
+                this._settings.set_int('intensity', i);
+                this._settings.set_boolean('enabled', true);
+            });
+            this.menu.addMenuItem(item);
+            return item;
+        });
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        const trees = new PopupMenu.PopupSwitchMenuItem('Trees & lights in top bar',
+            this._settings.get_boolean('panel-trees'));
+        trees.connect('toggled', (_i, on) => this._settings.set_boolean('panel-trees', on));
+        this.menu.addMenuItem(trees);
+        const plow = new PopupMenu.PopupMenuItem('Send the snowplow');
+        plow.connect('activate', () => ext._scene?.sendPlow());
+        this.menu.addMenuItem(plow);
+
+        this._sync();
+        this._sid = this._settings.connect('changed::intensity', () => this._sync());
+        this.connect('destroy', () => this._settings.disconnect(this._sid));
+    }
+
+    _sync() {
+        const cur = this._settings.get_int('intensity');
+        this._items.forEach((it, i) => it.setOrnament(i === cur
+            ? PopupMenu.Ornament.CHECK : PopupMenu.Ornament.NONE));
+        this.subtitle = LEVELS[cur];
+    }
+});
+
+const SnowIndicator = GObject.registerClass(
+class SnowIndicator extends SystemIndicator {
+    _init(ext) {
+        super._init();
+        this.quickSettingsItems.push(new SnowToggle(ext));
+    }
+});
+
+export default class XmasSnowExtension extends Extension {
+    enable() {
+        this._settings = this.getSettings();
+        this._indicator = new SnowIndicator(this);
+        Main.panel.statusArea.quickSettings.addExternalIndicator(this._indicator);
+
+        this._enabledId = this._settings.connect('changed::enabled', () => this._sync());
+        // start once the shell has settled (panel sizes known)
+        this._startId = GLib.idle_add(GLib.PRIORITY_LOW, () => {
+            this._startId = 0;
+            this._sync();
+            return GLib.SOURCE_REMOVE;
+        });
+
+        const testDir = GLib.getenv('XMAS_SNOW_TEST');
+        if (testDir) this._runTest(testDir);
+    }
+
+    _sync() {
+        const on = this._settings.get_boolean('enabled');
+        if (on && !this._scene) {
+            try {
+                this._scene = new SnowScene(this._settings);
+            } catch (e) {
+                console.error(`xmas-snow: could not start: ${e}\n${e.stack}`);
+            }
+        } else if (!on && this._scene) {
+            this._scene.destroy();
+            this._scene = null;
+        }
+    }
+
+    // Headless self-test: screenshots at a few moments, then a 'done' file.
+    _runTest(dir) {
+        const shots = [[9, 'snow'], [13, 'plow'], [16, 'plow2'], [19.5, 'winplow'], [24, 'after']];
+        const t0 = GLib.get_monotonic_time();
+        const shooter = new Shell.Screenshot();
+        let i = 0, plowed = false;
+        this._testId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            const t = (GLib.get_monotonic_time() - t0) / 1e6;
+            if (!plowed && t > 11 && this._scene) {
+                plowed = true;
+                this._scene.sendPlow();
+            }
+            if (plowed === true && t > 18 && this._scene) {
+                plowed = 2;
+                this._scene._endPlow();
+                this._scene.sendPlowToWindow();
+            }
+            if (i < shots.length && t >= shots[i][0]) {
+                const name = shots[i++][1];
+                console.log(`xmas-snow test ${name}: ${JSON.stringify(this._scene?.stats())}`);
+                const file = Gio.File.new_for_path(`${dir}/${name}.png`);
+                const stream = file.replace(null, false, Gio.FileCreateFlags.NONE, null);
+                shooter.screenshot(false, stream, (o, res) => {
+                    try { o.screenshot_finish(res); } catch (e) { console.error(`xmas-snow test: ${e}`); }
+                    stream.close(null);
+                });
+            }
+            if (i >= shots.length) {
+                GLib.timeout_add(GLib.PRIORITY_DEFAULT, 800, () => {
+                    GLib.file_set_contents(`${dir}/done`, 'ok');
+                    return GLib.SOURCE_REMOVE;
+                });
+                this._testId = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    disable() {
+        if (this._testId) GLib.source_remove(this._testId);
+        this._testId = 0;
+        if (this._startId) GLib.source_remove(this._startId);
+        this._startId = 0;
+        this._settings?.disconnect(this._enabledId);
+        this._scene?.destroy();
+        this._scene = null;
+        this._indicator?.quickSettingsItems.forEach(i => i.destroy());
+        this._indicator?.destroy();
+        this._indicator = null;
+        this._settings = null;
+    }
+}

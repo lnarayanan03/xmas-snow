@@ -1,0 +1,8 @@
+{
+  "uuid": "xmas-snow@ranga",
+  "name": "Let It Snow",
+  "description": "Big fluffy snow that piles up on your windows and the bottom of the screen, pine trees in the top bar, and a little snowplow that clears it.",
+  "shell-version": ["46"],
+  "settings-schema": "org.gnome.shell.extensions.xmas-snow",
+  "version": 1
+}

@@ -1,0 +1,359 @@
+// Cairo drawing for the snow scene: flakes, snow piles, pine trees, the plow.
+// Everything here is pure drawing; snow.js owns the simulation.
+
+import Cairo from 'cairo';
+
+const TAU = Math.PI * 2;
+
+// Bulb colours for tree and panel lights.
+export const BULBS = [
+    [1.0, 0.25, 0.3], [1.0, 0.8, 0.2], [0.3, 0.85, 1.0],
+    [0.45, 1.0, 0.45], [1.0, 0.45, 0.9], [1.0, 0.55, 0.15],
+];
+
+// Deterministic pseudo-random, so trees look the same every repaint.
+export function rand(seed) {
+    const x = Math.sin(seed * 12.9898 + 78.233) * 43758.5453;
+    return x - Math.floor(x);
+}
+
+// One snowflake sprite, drawn once into its own DrawingArea.
+// kind 0: soft round puff, 1: six-arm crystal, 2: fluffy clump.
+export function drawFlake(cr, size, kind, seed) {
+    const c = size / 2;
+    cr.translate(c, c);
+    if (kind === 1) {
+        // Faint dark halo first, so crystals still read over white windows.
+        cr.setLineCap(Cairo.LineCap.ROUND);
+        for (const [w, rgba] of [[size * 0.16, [0.25, 0.35, 0.5, 0.28]], [size * 0.075, [1, 1, 1, 0.97]]]) {
+            cr.setLineWidth(w);
+            cr.setSourceRGBA(...rgba);
+            const r = c * 0.86;
+            for (let i = 0; i < 6; i++) {
+                const a = i * TAU / 6;
+                const ca = Math.cos(a), sa = Math.sin(a);
+                cr.moveTo(0, 0);
+                cr.lineTo(ca * r, sa * r);
+                // little side branches
+                for (const t of [0.45, 0.7]) {
+                    const bx = ca * r * t, by = sa * r * t, bl = r * (0.9 - t) * 0.75;
+                    for (const s of [-1, 1]) {
+                        const b = a + s * 0.85;
+                        cr.moveTo(bx, by);
+                        cr.lineTo(bx + Math.cos(b) * bl, by + Math.sin(b) * bl);
+                    }
+                }
+            }
+            cr.stroke();
+        }
+        cr.setSourceRGBA(1, 1, 1, 1);
+        cr.arc(0, 0, size * 0.09, 0, TAU);
+        cr.fill();
+        return;
+    }
+    if (kind === 2) {
+        // clump: a few overlapping puffs
+        for (let i = 0; i < 5; i++) {
+            const a = rand(seed + i) * TAU, d = c * 0.35 * rand(seed + i * 3);
+            puff(cr, Math.cos(a) * d, Math.sin(a) * d, c * (0.45 + 0.2 * rand(seed + i * 7)));
+        }
+        return;
+    }
+    puff(cr, 0, 0, c * 0.92);
+}
+
+function puff(cr, x, y, r) {
+    const g = new Cairo.RadialGradient(x, y - r * 0.2, 0, x, y, r);
+    g.addColorStopRGBA(0, 1, 1, 1, 1);
+    g.addColorStopRGBA(0.55, 1, 1, 1, 0.92);
+    g.addColorStopRGBA(0.8, 0.86, 0.92, 1, 0.55);
+    g.addColorStopRGBA(1, 0.6, 0.72, 0.9, 0);
+    cr.setSource(g);
+    cr.arc(x, y, r, 0, TAU);
+    cr.fill();
+}
+
+// A snow pile: heights[] (px) sampled every binW px, resting on y = baseY.
+export function drawPile(cr, heights, binW, baseY, x0 = 0) {
+    const n = heights.length;
+    if (!n) return;
+    let peak = 0;
+    for (const h of heights) peak = Math.max(peak, h);
+    if (peak < 0.4) return;
+
+    const pt = i => [x0 + i * binW + binW / 2, baseY - heights[i]];
+    const path = () => {
+        cr.moveTo(x0, baseY);
+        cr.lineTo(x0, baseY - heights[0] * 0.6);
+        let [px, py] = pt(0);
+        cr.lineTo(px, py);
+        for (let i = 1; i < n; i++) {
+            const [x, y] = pt(i);
+            cr.curveTo(px + binW / 2, py, x - binW / 2, y, x, y);
+            px = x; py = y;
+        }
+        cr.lineTo(x0 + n * binW, baseY - heights[n - 1] * 0.6);
+        cr.lineTo(x0 + n * binW, baseY);
+        cr.closePath();
+    };
+
+    // soft shadow just under the surface
+    cr.save();
+    cr.translate(0, 1.5);
+    path();
+    cr.setSourceRGBA(0.1, 0.18, 0.3, 0.25);
+    cr.fill();
+    cr.restore();
+
+    path();
+    const g = new Cairo.LinearGradient(0, baseY - peak, 0, baseY);
+    g.addColorStopRGBA(0, 1, 1, 1, 1);
+    g.addColorStopRGBA(0.6, 0.93, 0.96, 1, 1);
+    g.addColorStopRGBA(1, 0.78, 0.86, 0.97, 1);
+    cr.setSource(g);
+    cr.fillPreserve();
+    // crisp sparkly top line
+    cr.setSourceRGBA(1, 1, 1, 1);
+    cr.setLineWidth(1.2);
+    cr.stroke();
+}
+
+// Pine tree with snowy tiers and twinkling lights. (x, baseY) is the trunk
+// bottom; t is time in seconds for the twinkle.
+export function drawPine(cr, x, baseY, h, t, seed, { star = true, lights = true } = {}) {
+    const trunkH = h * 0.12, trunkW = Math.max(2, h * 0.09);
+    cr.setSourceRGBA(0.36, 0.22, 0.12, 1);
+    cr.rectangle(x - trunkW / 2, baseY - trunkH, trunkW, trunkH);
+    cr.fill();
+
+    const tiers = h > 40 ? 4 : 3;
+    const top = baseY - h;
+    const bottom = baseY - trunkH;
+    const span = bottom - top;
+    const lightPts = [];
+    for (let i = 0; i < tiers; i++) {
+        // tiers overlap: each goes from its apex down to its own base
+        const apex = top + span * (i / tiers) * 0.78;
+        const base = top + span * ((i + 1) / tiers);
+        const halfW = h * (0.14 + 0.24 * (i + 1) / tiers);
+        const g = new Cairo.LinearGradient(x - halfW, 0, x + halfW, 0);
+        g.addColorStopRGBA(0, 0.1, 0.42, 0.2, 1);
+        g.addColorStopRGBA(0.5, 0.17, 0.6, 0.3, 1);
+        g.addColorStopRGBA(1, 0.06, 0.32, 0.16, 1);
+        cr.setSource(g);
+        cr.moveTo(x, apex);
+        cr.lineTo(x + halfW, base);
+        // wavy bottom edge
+        const waves = 4;
+        for (let k = waves; k > 0; k--) {
+            const xa = x - halfW + (2 * halfW) * (k - 1) / waves;
+            const xm = x - halfW + (2 * halfW) * (k - 0.5) / waves;
+            cr.curveTo(xm + halfW / waves * 0.3, base + h * 0.035, xm - halfW / waves * 0.3, base + h * 0.035, xa, base);
+        }
+        cr.closePath();
+        cr.fill();
+
+        // a light dusting of snow on the upper part of each tier's slopes
+        cr.setSourceRGBA(1, 1, 1, 0.92);
+        const sw = Math.max(1, h * 0.022), reach = 0.6;
+        const ex = halfW * reach, ey = apex + (base - apex) * reach;
+        cr.moveTo(x, apex);
+        cr.lineTo(x + ex, ey);
+        cr.lineTo(x + ex * 0.85, ey + sw);
+        cr.lineTo(x, apex + sw * 2.2);
+        cr.lineTo(x - ex * 0.85, ey + sw);
+        cr.lineTo(x - ex, ey);
+        cr.closePath();
+        cr.fill();
+
+        for (let k = 0; k < 3 + i; k++) {
+            const f = (k + 0.5) / (3 + i);
+            lightPts.push([x - halfW * 0.8 + f * halfW * 1.6, base - (base - apex) * 0.18 + Math.sin(f * 7) * 2]);
+        }
+    }
+
+    if (lights) {
+        lightPts.forEach(([lx, ly], k) => {
+            const c = BULBS[(k + Math.floor(seed)) % BULBS.length];
+            const tw = 0.55 + 0.45 * Math.sin(t * (2 + rand(seed + k) * 3) + k * 1.7);
+            const r = Math.max(1.1, h * 0.022);
+            const glow = new Cairo.RadialGradient(lx, ly, 0, lx, ly, r * 3.2);
+            glow.addColorStopRGBA(0, c[0], c[1], c[2], 0.55 * tw);
+            glow.addColorStopRGBA(1, c[0], c[1], c[2], 0);
+            cr.setSource(glow);
+            cr.arc(lx, ly, r * 3.2, 0, TAU);
+            cr.fill();
+            cr.setSourceRGBA(c[0] * 0.6 + 0.4 * tw, c[1] * 0.6 + 0.4 * tw, c[2] * 0.6 + 0.4 * tw, 1);
+            cr.arc(lx, ly, r, 0, TAU);
+            cr.fill();
+        });
+    }
+
+    if (star) {
+        const r = Math.max(2.5, h * 0.07);
+        const glowA = 0.5 + 0.3 * Math.sin(t * 2.2 + seed);
+        const glow = new Cairo.RadialGradient(x, top, 0, x, top, r * 3);
+        glow.addColorStopRGBA(0, 1, 0.9, 0.4, glowA);
+        glow.addColorStopRGBA(1, 1, 0.9, 0.4, 0);
+        cr.setSource(glow);
+        cr.arc(x, top, r * 3, 0, TAU);
+        cr.fill();
+        cr.setSourceRGBA(1, 0.85, 0.2, 1);
+        for (let i = 0; i < 10; i++) {
+            const a = -Math.PI / 2 + i * TAU / 10;
+            const rr = i % 2 ? r * 0.45 : r;
+            const px = x + Math.cos(a) * rr, py = top + Math.sin(a) * rr;
+            if (i === 0) cr.moveTo(px, py); else cr.lineTo(px, py);
+        }
+        cr.closePath();
+        cr.fill();
+    }
+}
+
+// A string of bulbs drooping between hooks along y.
+export function drawLightString(cr, x0, x1, y, t, spacing = 26) {
+    const n = Math.max(1, Math.floor((x1 - x0) / spacing));
+    const step = (x1 - x0) / n;
+    cr.setSourceRGBA(0.08, 0.2, 0.1, 0.9);
+    cr.setLineWidth(1.2);
+    cr.moveTo(x0, y);
+    for (let i = 0; i < n; i++) {
+        const a = x0 + i * step, b = a + step;
+        cr.curveTo(a + step * 0.3, y + 6, b - step * 0.3, y + 6, b, y);
+    }
+    cr.stroke();
+    for (let i = 0; i < n; i++) {
+        const bx = x0 + (i + 0.5) * step, by = y + 5.5;
+        const c = BULBS[i % BULBS.length];
+        // lights chase along the string
+        const on = 0.35 + 0.65 * Math.max(0, Math.sin(t * 3 - i * 0.9));
+        const glow = new Cairo.RadialGradient(bx, by + 2, 0, bx, by + 2, 9);
+        glow.addColorStopRGBA(0, c[0], c[1], c[2], 0.6 * on);
+        glow.addColorStopRGBA(1, c[0], c[1], c[2], 0);
+        cr.setSource(glow);
+        cr.arc(bx, by + 2, 9, 0, TAU);
+        cr.fill();
+        cr.setSourceRGBA(0.15, 0.15, 0.15, 1);
+        cr.rectangle(bx - 1.5, by - 1, 3, 2.5);
+        cr.fill();
+        cr.setSourceRGBA(c[0] * (0.45 + 0.55 * on), c[1] * (0.45 + 0.55 * on), c[2] * (0.45 + 0.55 * on), 1);
+        cr.save();
+        cr.translate(bx, by + 3);
+        cr.scale(1, 1.45);
+        cr.arc(0, 0, 2.4, 0, TAU);
+        cr.restore();
+        cr.fill();
+    }
+}
+
+// The little snowplow. (x, baseY) = middle of the wheels on the ground,
+// dir = +1 drives right, -1 left. mound = snow being pushed (px of height).
+export function drawPlow(cr, x, baseY, dir, s, t, mound) {
+    cr.save();
+    cr.translate(x, baseY);
+    cr.scale(dir * s, s);
+    // now drawing facing right, ground at y = 0, ~70 px long, 40 px tall
+
+    // pushed snow heap in front of the blade
+    if (mound > 0.5) {
+        const mh = Math.min(30, 4 + Math.sqrt(mound) * 1.5);
+        const g = new Cairo.LinearGradient(0, -mh, 0, 0);
+        g.addColorStopRGBA(0, 1, 1, 1, 1);
+        g.addColorStopRGBA(1, 0.8, 0.87, 0.97, 1);
+        cr.setSource(g);
+        cr.moveTo(36, 0);
+        cr.curveTo(38, -mh * 1.1, 52 + mh * 0.4, -mh, 58 + mh * 0.9, 0);
+        cr.closePath();
+        cr.fill();
+    }
+
+    // blade
+    cr.setSourceRGBA(0.98, 0.78, 0.1, 1);
+    cr.moveTo(30, -22);
+    cr.curveTo(38, -18, 39, -6, 36, 1);
+    cr.lineTo(32, 1);
+    cr.curveTo(34, -6, 33, -15, 27, -19);
+    cr.closePath();
+    cr.fill();
+    cr.setSourceRGBA(0.2, 0.2, 0.2, 1);
+    cr.setLineWidth(2);
+    cr.moveTo(18, -8); cr.lineTo(31, -10);
+    cr.stroke();
+
+    // body
+    const body = new Cairo.LinearGradient(0, -26, 0, -4);
+    body.addColorStopRGBA(0, 1.0, 0.55, 0.12, 1);
+    body.addColorStopRGBA(1, 0.85, 0.32, 0.05, 1);
+    cr.setSource(body);
+    roundRect(cr, -30, -18, 50, 14, 3);
+    cr.fill();
+    // cab
+    cr.setSource(body);
+    roundRect(cr, -24, -34, 24, 18, 3);
+    cr.fill();
+    cr.setSourceRGBA(0.62, 0.85, 1, 0.95);
+    roundRect(cr, -20, -31, 9, 10, 1.5);
+    cr.fill();
+    roundRect(cr, -9, -31, 7, 10, 1.5);
+    cr.fill();
+    // stripe
+    cr.setSourceRGBA(0.15, 0.15, 0.18, 1);
+    cr.rectangle(-30, -11, 50, 2.5);
+    cr.fill();
+
+    // beacon on the roof
+    const on = Math.sin(t * 9) > 0;
+    cr.setSourceRGBA(0.3, 0.3, 0.3, 1);
+    cr.rectangle(-15, -36, 6, 2);
+    cr.fill();
+    cr.setSourceRGBA(1, on ? 0.75 : 0.45, 0.1, 1);
+    cr.arc(-12, -38, 3, Math.PI, 0);
+    cr.fill();
+    if (on) {
+        const g = new Cairo.RadialGradient(-12, -38, 0, -12, -38, 16);
+        g.addColorStopRGBA(0, 1, 0.75, 0.1, 0.55);
+        g.addColorStopRGBA(1, 1, 0.75, 0.1, 0);
+        cr.setSource(g);
+        cr.arc(-12, -38, 16, 0, TAU);
+        cr.fill();
+    }
+
+    // wheels (spinning spokes)
+    for (const wx of [-20, 10]) {
+        cr.setSourceRGBA(0.1, 0.1, 0.12, 1);
+        cr.arc(wx, -5, 6, 0, TAU);
+        cr.fill();
+        cr.setSourceRGBA(0.6, 0.6, 0.65, 1);
+        cr.arc(wx, -5, 2.6, 0, TAU);
+        cr.fill();
+        cr.setSourceRGBA(0.35, 0.35, 0.4, 1);
+        cr.setLineWidth(1);
+        const a = t * 10;
+        for (let k = 0; k < 3; k++) {
+            cr.moveTo(wx, -5);
+            cr.lineTo(wx + Math.cos(a + k * 2.1) * 5, -5 + Math.sin(a + k * 2.1) * 5);
+        }
+        cr.stroke();
+    }
+
+    // exhaust puffs
+    for (let k = 0; k < 3; k++) {
+        const ph = (t * 1.3 + k / 3) % 1;
+        cr.setSourceRGBA(0.75, 0.75, 0.8, 0.35 * (1 - ph));
+        cr.arc(-28 - ph * 14, -36 - ph * 12, 2 + ph * 5, 0, TAU);
+        cr.fill();
+    }
+    cr.setSourceRGBA(0.25, 0.25, 0.28, 1);
+    cr.rectangle(-28, -36, 3, 18);
+    cr.fill();
+    cr.restore();
+}
+
+function roundRect(cr, x, y, w, h, r) {
+    cr.newSubPath();
+    cr.arc(x + w - r, y + r, r, -Math.PI / 2, 0);
+    cr.arc(x + w - r, y + h - r, r, 0, Math.PI / 2);
+    cr.arc(x + r, y + h - r, r, Math.PI / 2, Math.PI);
+    cr.arc(x + r, y + r, r, Math.PI, 1.5 * Math.PI);
+    cr.closePath();
+}

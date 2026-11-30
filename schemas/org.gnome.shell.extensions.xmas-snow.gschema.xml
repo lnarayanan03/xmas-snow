@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<schemalist>
+  <schema id="org.gnome.shell.extensions.xmas-snow" path="/org/gnome/shell/extensions/xmas-snow/">
+    <key name="enabled" type="b"><default>true</default><summary>Snow is falling</summary></key>
+    <key name="intensity" type="i"><default>1</default><range min="0" max="2"/>
+      <summary>0 flurries, 1 snowfall, 2 Buffalo lake-effect</summary></key>
+    <key name="panel-trees" type="b"><default>true</default><summary>Pine trees and lights in the top bar</summary></key>
+  </schema>
+</schemalist>
