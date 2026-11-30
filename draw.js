@@ -316,3 +316,108 @@ function roundRect(cr, x, y, w, h, r) {
     cr.arc(x + r, y + r, r, Math.PI, 1.5 * Math.PI);
     cr.closePath();
 }
+
+// A sleigh pulled by a small team of flying reindeer, facing right.
+// (x, y) = sleigh runner bottom-left; s = scale (1 ~ 26 px tall, ~150 px long);
+// t = time for the galloping legs. Lead reindeer has a glowing red nose.
+export function drawSleigh(cr, x, y, s, t, team = 4) {
+    cr.save();
+    cr.translate(x, y);
+    cr.scale(s, s);
+    const brown = [0.66, 0.45, 0.27], dark = [0.5, 0.33, 0.2];
+
+    // reins: a thin gold line from the sleigh to the lead reindeer
+    const deerX = k => 40 + k * 26;
+    const bob = k => Math.sin(t * 6 + k * 0.9) * 1.2;
+    cr.setSourceRGBA(0.85, 0.7, 0.3, 0.8);
+    cr.setLineWidth(0.7);
+    cr.moveTo(30, -14);
+    for (let k = 0; k < team; k++) cr.lineTo(deerX(k) + 8, -13 + bob(k));
+    cr.stroke();
+
+    // sleigh: curled runner + red body + a sack of presents
+    cr.setSourceRGBA(0.85, 0.7, 0.3, 1);
+    cr.setLineWidth(1.4);
+    cr.moveTo(0, -1);
+    cr.lineTo(28, -1);
+    cr.curveTo(34, -1, 35, -6, 31, -7);
+    cr.stroke();
+    cr.setSourceRGBA(0.12, 0.45, 0.2, 1);
+    cr.arc(9, -16, 6, 0, TAU);
+    cr.fill();
+    cr.setSourceRGBA(0.8, 0.12, 0.12, 1);
+    cr.moveTo(1, -16);
+    cr.curveTo(1, -4, 4, -4, 10, -4);
+    cr.lineTo(24, -4);
+    cr.curveTo(28, -4, 29, -10, 29, -13);
+    cr.lineTo(19, -12);
+    cr.lineTo(15, -16);
+    cr.closePath();
+    cr.fill();
+    cr.setSourceRGBA(0.95, 0.8, 0.35, 1);
+    cr.rectangle(2, -9, 25, 1.2);
+    cr.fill();
+
+    for (let k = 0; k < team; k++) {
+        const dx = deerX(k), dy = -10 + bob(k);
+        const ph = t * 9 + k * 1.3;
+        // legs gallop: front pair and back pair swing opposite
+        cr.setSourceRGBA(...dark, 1);
+        cr.setLineWidth(1.3);
+        for (const [lx, sgn] of [[2, 1], [4, -1], [13, -1], [15, 1]]) {
+            const a = Math.sin(ph) * 0.7 * sgn;
+            cr.moveTo(dx + lx, dy + 1);
+            cr.lineTo(dx + lx + Math.sin(a) * 5, dy + 1 + Math.cos(a) * 5);
+        }
+        cr.stroke();
+        // body, neck, head
+        cr.setSourceRGBA(...brown, 1);
+        cr.save();
+        cr.translate(dx + 9, dy - 1);
+        cr.scale(9, 4);
+        cr.arc(0, 0, 1, 0, TAU);
+        cr.restore();
+        cr.fill();
+        cr.moveTo(dx + 14, dy - 2);
+        cr.lineTo(dx + 18, dy - 8);
+        cr.lineTo(dx + 20, dy - 7);
+        cr.lineTo(dx + 17, dy);
+        cr.closePath();
+        cr.fill();
+        cr.save();
+        cr.translate(dx + 20.5, dy - 8);
+        cr.scale(3, 2);
+        cr.arc(0, 0, 1, 0, TAU);
+        cr.restore();
+        cr.fill();
+        // tail tuft
+        cr.setSourceRGBA(0.95, 0.92, 0.85, 1);
+        cr.arc(dx + 0.5, dy - 2, 1.4, 0, TAU);
+        cr.fill();
+        // antlers
+        cr.setSourceRGBA(0.75, 0.6, 0.4, 1);
+        cr.setLineWidth(0.9);
+        cr.moveTo(dx + 19, dy - 9.5);
+        cr.lineTo(dx + 17, dy - 15);
+        cr.moveTo(dx + 18, dy - 12);
+        cr.lineTo(dx + 15.5, dy - 13);
+        cr.moveTo(dx + 17.6, dy - 13.8);
+        cr.lineTo(dx + 19.5, dy - 16);
+        cr.stroke();
+        if (k === team - 1) {
+            const glow = 0.6 + 0.4 * Math.sin(t * 5);
+            const g = new Cairo.RadialGradient(dx + 23.5, dy - 8, 0, dx + 23.5, dy - 8, 6);
+            g.addColorStopRGBA(0, 1, 0.15, 0.1, 0.6 * glow);
+            g.addColorStopRGBA(1, 1, 0.15, 0.1, 0);
+            cr.setSource(g);
+            cr.arc(dx + 23.5, dy - 8, 6, 0, TAU);
+            cr.fill();
+            cr.setSourceRGBA(1, 0.2, 0.15, 1);
+        } else {
+            cr.setSourceRGBA(0.15, 0.08, 0.05, 1);
+        }
+        cr.arc(dx + 23.3, dy - 8, 1.2, 0, TAU);
+        cr.fill();
+    }
+    cr.restore();
+}

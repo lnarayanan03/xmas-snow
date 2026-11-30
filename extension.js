@@ -35,9 +35,16 @@ class SnowToggle extends QuickMenuToggle {
             this._settings.get_boolean('panel-trees'));
         trees.connect('toggled', (_i, on) => this._settings.set_boolean('panel-trees', on));
         this.menu.addMenuItem(trees);
+        const deer = new PopupMenu.PopupSwitchMenuItem('Reindeer fly over the top bar',
+            this._settings.get_boolean('reindeer'));
+        deer.connect('toggled', (_i, on) => this._settings.set_boolean('reindeer', on));
+        this.menu.addMenuItem(deer);
         const plow = new PopupMenu.PopupMenuItem('Send the snowplow');
         plow.connect('activate', () => ext._scene?.sendPlow());
         this.menu.addMenuItem(plow);
+        const fly = new PopupMenu.PopupMenuItem('Send the reindeer');
+        fly.connect('activate', () => ext._scene?.sendReindeer());
+        this.menu.addMenuItem(fly);
 
         this._sync();
         this._sid = this._settings.connect('changed::intensity', () => this._sync());
@@ -94,12 +101,21 @@ export default class XmasSnowExtension extends Extension {
 
     // Headless self-test: screenshots at a few moments, then a 'done' file.
     _runTest(dir) {
-        const shots = [[9, 'snow'], [13, 'plow'], [16, 'plow2'], [19.5, 'winplow'], [24, 'after']];
+        const shots = [[5, 'reindeer'], [9, 'snow'], [13, 'plow'], [16, 'plow2'], [19.5, 'winplow'], [21.5, 'winplow2'], [24, 'after']];
+        let placed = false;
         const t0 = GLib.get_monotonic_time();
         const shooter = new Shell.Screenshot();
         let i = 0, plowed = false;
         this._testId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             const t = (GLib.get_monotonic_time() - t0) / 1e6;
+            if (!placed && t > 1.5) {
+                // Terminal covers the right part of the Editor's top edge
+                for (const a of global.get_window_actors()) {
+                    const w = a.meta_window, title = w.get_title();
+                    if (title === 'Editor') { placed = true; w.move_frame(true, 300, 300); }
+                    if (title === 'Terminal') w.move_frame(true, 750, 200);
+                }
+            }
             if (!plowed && t > 11 && this._scene) {
                 plowed = true;
                 this._scene.sendPlow();
@@ -107,7 +123,12 @@ export default class XmasSnowExtension extends Extension {
             if (plowed === true && t > 18 && this._scene) {
                 plowed = 2;
                 this._scene._endPlow();
-                this._scene.sendPlowToWindow();
+                const sc = this._scene;
+                // prefer a partly covered window, to watch the plow use only its open side
+                const part = sc._surfaces.find(x => x !== sc._ground &&
+                    x.segments().some(g => g[0] === 0 && g[1] < x.h.length));
+                if (part) sc.sendPlow(part, part.segments().find(g => g[0] === 0));
+                else sc.sendPlowToWindow();
             }
             if (i < shots.length && t >= shots[i][0]) {
                 const name = shots[i++][1];

@@ -7,21 +7,21 @@ import Meta from 'gi://Meta';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import { drawFlake, drawPile, drawPine, drawPlow, drawLightString } from './draw.js';
+import { drawFlake, drawPile, drawPine, drawPlow, drawLightString, drawSleigh } from './draw.js';
 
 const BIN = 4;                 // pile resolution, px
 const WIN_AREA_H = 44;         // drawing room above a window's top edge (plow)
 const GROUND_AREA_H = 64;      // drawing room at the bottom of the screen (plow)
-const WIN_MAX = 5;             // deepest snow on a window, px: a fine dusting
+const WIN_MAX = 6;             // deepest snow on a window, px: a fine dusting
 const GROUND_MAX = 12;         // deepest snow on the ground, px
 const MAX_CHUNKS = 40;
 
 // Snow is fine dust: barely-there specks you notice only when you look.
 // [speck count, landing mass, wind strength] per intensity
 const INTENSITY = [
-    { count: 120, mass: 0.35, wind: 6 },
-    { count: 220, mass: 0.5, wind: 10 },
-    { count: 360, mass: 0.7, wind: 16 },   // Buffalo lake-effect
+    { count: 120, mass: 1.0, wind: 6 },
+    { count: 220, mass: 1.4, wind: 10 },
+    { count: 360, mass: 1.9, wind: 16 },   // Buffalo lake-effect
 ];
 // per depth (far, mid, near): size px, opacity, fall speed, sway
 const DEPTH = [
@@ -88,12 +88,16 @@ class Surface {
     deposit(x, mass) {
         const b = Math.floor((x - this.x0) / BIN);
         const n = this.h.length;
+        const seg = this.segmentAt(b);
+        if (!seg) return;
         for (let d = -2; d <= 2; d++) {
             const i = b + d;
-            if (i < 0 || i >= n) continue;
+            if (i < seg[0] || i >= seg[1]) continue;
             const w = [0.15, 0.5, 1, 0.5, 0.15][d + 2];
-            // snow does not pile as high right at an edge
-            const edge = Math.min(i + 1, n - i) * BIN;
+            // snow does not pile as high right at an open edge; where another
+            // window covers it, the pile just runs underneath
+            const l = seg[0] === 0 ? i + 1 : 99, r = seg[1] === n ? n - i : 99;
+            const edge = Math.min(l, r) * BIN;
             const cap = this.maxH * Math.min(1, 0.25 + edge / 60);
             this.h[i] = Math.min(cap, this.h[i] + mass * w * 0.55);
         }
@@ -104,6 +108,7 @@ class Surface {
     settle() {
         const h = this.h;
         for (let i = 1; i < h.length; i++) {
+            if (!this.vis[i] || !this.vis[i - 1]) continue;
             const d = h[i] - h[i - 1];
             if (Math.abs(d) > 0.6) {
                 const m = (Math.abs(d) - 0.6) * 0.35 * Math.sign(d);
@@ -111,6 +116,32 @@ class Surface {
                 h[i - 1] += m;
             }
         }
+    }
+
+    // exposed runs of bins: [[start, end), ...]
+    segments() {
+        const out = [];
+        let a = -1;
+        for (let i = 0; i <= this.vis.length; i++) {
+            const v = i < this.vis.length && this.vis[i];
+            if (v && a < 0) a = i;
+            else if (!v && a >= 0) { out.push([a, i]); a = -1; }
+        }
+        return out;
+    }
+
+    segmentAt(b) {
+        if (b < 0 || b >= this.vis.length || !this.vis[b]) return null;
+        let a = b, e = b + 1;
+        while (a > 0 && this.vis[a - 1]) a--;
+        while (e < this.vis.length && this.vis[e]) e++;
+        return [a, e];
+    }
+
+    segMean([a, e]) {
+        let s = 0;
+        for (let i = a; i < e; i++) s += this.h[i];
+        return e > a ? s / (e - a) : 0;
     }
 
     get mean() {
@@ -126,15 +157,23 @@ class Surface {
 
     _draw(cr) {
         const baseY = this.areaH;
-        const hv = this.vis.every(v => v) ? this.h : this.h.map((v, i) => (this.vis[i] ? v : 0));
-        drawPile(cr, hv, BIN, baseY, 0);
+        // each exposed stretch is its own little pile
+        for (const [a, e] of this.segments())
+            drawPile(cr, this.h.subarray(a, e), BIN, baseY, a * BIN);
         const p = this.plow;
         if (p) {
+            cr.save();
+            if (p.clip) {
+                // the plow drives out from under / in under the covering window
+                cr.rectangle(p.clip[0] - this.x0, -100, p.clip[1] - p.clip[0], this.areaH + 200);
+                cr.clip();
+            }
             cr.pushGroup();
             drawPlow(cr, p.x - this.x0, baseY - Math.min(4, this.heightAt(p.x) > 0 ? 2 : 0),
                 p.dir, p.scale, this.t, p.mound);
             cr.popGroupToSource();
             cr.paintWithAlpha(p.alpha);
+            cr.restore();
         }
     }
 
@@ -180,12 +219,29 @@ export class SnowScene {
         paintOnce(this._deco, cr => this._drawDeco(cr));
         ui.insert_child_above(this._deco, Main.layoutManager.panelBox);
         this._gaps = [];
+        this._trees = [{ x: null, on: false, small: 0 }, { x: null, on: false, small: 0 }];
+
+        // reindeer + sleigh: their own small actor that flies across the top bar
+        this._sleighS = this._panelH * 0.85 / 26;
+        this._sleighW = Math.ceil(150 * this._sleighS) + 8;
+        this._sleigh = new St.DrawingArea({ reactive: false, visible: false,
+            width: this._sleighW, height: this._panelH, opacity: 235 });
+        paintOnce(this._sleigh, cr => {
+            const f = this._flight;
+            if (!f) return;
+            if (f.dir < 0) { cr.translate(this._sleighW, 0); cr.scale(-1, 1); }
+            drawSleigh(cr, 4, this._panelH * 0.86, this._sleighS, this._t);
+        });
+        ui.insert_child_above(this._sleigh, this._deco);
+        this._flight = null;
+        this._nextFlight = GLib.getenv('XMAS_SNOW_TEST') ? 2 : 25;
 
         this._buildFlakes();
 
         this._sigs = [
             [this._settings, this._settings.connect('changed::intensity', () => this._buildFlakes())],
             [this._settings, this._settings.connect('changed::panel-trees', () => this._deco.queue_repaint())],
+            [this._settings, this._settings.connect('changed::reindeer', () => this._endFlight())],
             [Main.overview, Main.overview.connect('showing', () => this._updateVisible())],
             [Main.overview, Main.overview.connect('hidden', () => this._updateVisible())],
             [global.display, global.display.connect('in-fullscreen-changed', () => this._updateVisible())],
@@ -203,6 +259,45 @@ export class SnowScene {
         this._hidden = Main.overview.visible || full;
         this._layer.visible = !this._hidden;
         this._deco.visible = !Main.overview.visible && !full;
+        if (!this._deco.visible && this._flight) this._endFlight();
+    }
+
+    // ---------- reindeer ----------
+
+    sendReindeer() {
+        if (this._flight || !this._deco.visible) return;
+        const dir = Math.random() < 0.6 ? 1 : -1;
+        const W = this._W, w = this._sleighW;
+        this._flight = { dir, x: dir > 0 ? -w : W, end: dir > 0 ? W : -w, speed: 130, paintIn: 0 };
+        this._sleigh.visible = true;
+    }
+
+    _endFlight() {
+        this._flight = null;
+        this._sleigh.visible = false;
+        this._nextFlight = 100 + Math.random() * 120;
+    }
+
+    _stepFlight(dt) {
+        if (!this._flight) {
+            this._nextFlight -= dt;
+            if (this._nextFlight <= 0) {
+                if (this._settings.get_boolean('reindeer')) this.sendReindeer();
+                else this._nextFlight = 30;
+            }
+            return;
+        }
+        const f = this._flight;
+        f.x += f.dir * f.speed * dt;
+        // a gentle rise and fall as they fly
+        const y = Math.sin(this._t * 1.3) * 1.5 - 1;
+        this._sleigh.set_position(this._mon.x + Math.round(f.x), this._mon.y + Math.round(y));
+        f.paintIn -= dt;
+        if (f.paintIn <= 0) {
+            f.paintIn = 1 / 20;
+            this._sleigh.queue_repaint();
+        }
+        if (f.dir > 0 ? f.x >= f.end : f.x <= f.end) this._endFlight();
     }
 
     // ---------- flakes ----------
@@ -291,7 +386,11 @@ export class SnowScene {
                     changed = true;
                 }
             }
-            if (changed) s.dirty = true;
+            if (changed) {
+                s.dirty = true;
+                // the plow's stretch changed shape under it: it goes home
+                if (s.plow) this._endPlow();
+            }
             s.stack = idx;
         });
 
@@ -335,21 +434,42 @@ export class SnowScene {
 
     // ---------- plow ----------
 
-    sendPlow(surface = this._ground) {
+    // seg = [startBin, endBin) of an exposed stretch; default: the deepest one
+    sendPlow(surface = this._ground, seg = null) {
         if (this._plow) return;
         const ground = surface === this._ground;
-        const dir = Math.random() < 0.5 ? 1 : -1;
+        const n = surface.h.length;
+        if (!seg) {
+            const segs = surface.segments().filter(g => ground || (g[1] - g[0]) * BIN >= 110);
+            segs.sort((a, b) => surface.segMean(b) - surface.segMean(a));
+            seg = segs[0];
+        }
+        if (!seg) return;
         const scale = ground ? 0.8 : 0.55;
-        const margin = ground ? -70 : 26;
-        const start = dir > 0 ? surface.x0 + margin : surface.x0 + surface.width - margin;
+        const A = surface.x0 + seg[0] * BIN, B = surface.x0 + seg[1] * BIN;
+        // which ends are open (the window's real edge) vs. tucked under another window
+        const openL = seg[0] === 0, openR = seg[1] === n;
+        let dir;
+        if (openL !== openR) dir = openR ? 1 : -1;      // push out the open side
+        else dir = Math.random() < 0.5 ? 1 : -1;
+        const hide = 64 * scale;                            // fully behind a covered edge
+        const pos = (edge, open) => {
+            if (ground) return edge === 'L' ? A - 70 : B + 70;
+            if (!open) return edge === 'L' ? A - hide : B + hide;
+            return edge === 'L' ? A + 26 : B - 26;
+        };
+        const start = dir > 0 ? pos('L', openL) : pos('R', openR);
+        const end = dir > 0 ? pos('R', openR) : pos('L', openL);
         this._plow = {
-            surface, dir, scale,
-            x: start, start,
-            end: dir > 0 ? surface.x0 + surface.width - margin : surface.x0 + margin,
+            surface, dir, scale, seg,
+            x: start, start, end,
             speed: ground ? 90 : 70,
             mound: 0,
-            alpha: ground ? 1 : 0,
-            fade: !ground,
+            alpha: 1,
+            fadeStart: !ground && (dir > 0 ? openL : openR),
+            fadeEnd: !ground && (dir > 0 ? openR : openL),
+            tumble: !ground && (dir > 0 ? openR : openL),
+            clip: ground || (openL && openR) ? null : [A, B],
         };
         surface.plow = this._plow;
         if (ground) this._sinceGroundPlow = 0; else this._sinceWinPlow = 0;
@@ -374,7 +494,7 @@ export class SnowScene {
         const a = Math.min(prevBlade, blade), b = Math.max(prevBlade, blade);
         for (let x = a; x <= b + BIN; x += BIN) {
             const i = Math.floor((x - s.x0) / BIN);
-            if (i < 0 || i >= s.h.length) continue;
+            if (i < p.seg[0] || i >= p.seg[1]) continue;
             if (s.h[i] > 0.5) {
                 p.mound += s.h[i] - 0.5;
                 s.h[i] = 0.5;
@@ -386,14 +506,13 @@ export class SnowScene {
                 p.dir * (40 + Math.random() * 60), -60 - Math.random() * 80, 2 + Math.random() * 2);
         }
         const done = p.dir > 0 ? p.x >= p.end : p.x <= p.end;
-        if (p.fade) {
-            // fade in where it starts and out where it stops, on the window
-            const dist = Math.min(Math.abs(p.x - p.start), Math.abs(p.end - p.x));
-            p.alpha = Math.max(0, Math.min(1, dist / 40));
-        }
+        // on an open window edge it fades in/out; under a covering window it is clipped
+        const fs = p.fadeStart ? Math.abs(p.x - p.start) / 40 : 1;
+        const fe = p.fadeEnd ? Math.abs(p.end - p.x) / 40 : 1;
+        p.alpha = Math.max(0, Math.min(1, fs, fe));
         s.dirty = true;
         if (done) {
-            if (s !== this._ground) {
+            if (p.tumble) {
                 // the pushed heap tumbles off the window's edge
                 for (let k = 0; k < Math.min(8, 2 + p.mound / 30); k++)
                     this._chunk(p.x + p.dir * 40 * p.scale, s.top - 4, p.dir * (20 + Math.random() * 50), -30 - Math.random() * 50, 2 + Math.random() * 2);
@@ -407,29 +526,44 @@ export class SnowScene {
     _measureGaps() {
         const p = Main.panel;
         const L = p._leftBox, C = p._centerBox, R = p._rightBox;
-        let leftEnd = L.x;
-        for (const c of L.get_children()) if (c.visible) leftEnd = Math.max(leftEnd, L.x + c.x + c.width);
-        let rightStart = R.x + R.width;
-        for (const c of R.get_children()) if (c.visible && c.width > 0) rightStart = Math.min(rightStart, R.x + c.x);
-        const gaps = [[leftEnd, C.x], [C.x + C.width, rightStart]];
-        const key = JSON.stringify(gaps.map(g => g.map(Math.round)));
-        if (key !== this._gapKey) {
-            this._gapKey = key;
-            this._gaps = gaps;
-        }
+        const xOf = a => a.get_transformed_position()[0] - this._mon.x;
+        let leftEnd = xOf(L);
+        for (const c of L.get_children())
+            if (c.visible && c.width > 0) leftEnd = Math.max(leftEnd, xOf(c) + c.width);
+        let rightStart = xOf(R) + R.width;
+        for (const c of R.get_children())
+            if (c.visible && c.width > 0) rightStart = Math.min(rightStart, xOf(c));
+        const cx = xOf(C);
+        this._gaps = [[leftEnd, cx], [cx + C.width, rightStart]];
+
+        // Trees stay put while panel items (live CPU/net text, music titles)
+        // change width; a tree only moves if an item would touch it, and only
+        // hides if its gap stays too narrow for over a second.
+        const half = this._panelH * 0.62 * 0.38 + 6;
+        this._gaps.forEach(([a, b], k) => {
+            const tr = this._trees[k];
+            const fits = b - a >= 2 * half;
+            if (fits) {
+                tr.small = 0;
+                if (tr.x === null || tr.x - half < a || tr.x + half > b || !tr.on)
+                    tr.x = (a + b) / 2;
+                tr.on = true;
+            } else if (tr.on && (tr.small += 0.25) > 1.0) {
+                tr.on = false;
+            }
+        });
     }
 
     _drawDeco(cr) {
         if (!this._settings.get_boolean('panel-trees')) return;
         const ph = this._panelH;
-        for (const [a, b] of this._gaps) {
-            // one small, quiet tree in the middle of each gap
-            if (b - a < 60) continue;
+        this._trees.forEach((tr, k) => {
+            if (!tr.on) return;
             cr.pushGroup();
-            drawPine(cr, (a + b) / 2, ph - 3, Math.round(ph * 0.62), this._t, a, { star: true });
+            drawPine(cr, tr.x, ph - 3, Math.round(ph * 0.62), this._t, 7 + k * 3, { star: true });
             cr.popGroupToSource();
             cr.paintWithAlpha(0.8);
-        }
+        });
         drawLightString(cr, 0, this._W, ph, this._t, 90);
     }
 
@@ -448,6 +582,7 @@ export class SnowScene {
             this._measureGaps();
             this._deco.queue_repaint();
         }
+        if (this._deco.visible) this._stepFlight(dt);
         if (this._hidden) return;
 
         this._refreshIn -= dt;
@@ -507,12 +642,21 @@ export class SnowScene {
         this._sinceGroundPlow += dt * this._fast;
         this._sinceWinPlow += dt * this._fast;
         if (!this._plow) {
-            if (this._sinceGroundPlow > 180 && this._ground.mean > 7)
+            if (this._sinceGroundPlow > 90 && this._ground.mean > 6)
                 this.sendPlow(this._ground);
-            else if (this._sinceWinPlow > 120) {
-                const deep = this._surfaces.filter(s => s !== this._ground && s.mean > 3 && s.width > 260);
-                if (deep.length) this.sendPlow(deep[0]);
-                else this._sinceWinPlow = 100;
+            else if (this._sinceWinPlow > 45) {
+                // the deepest exposed stretch of any window
+                let best = null;
+                for (const s of this._surfaces) {
+                    if (s === this._ground) continue;
+                    for (const g of s.segments()) {
+                        if ((g[1] - g[0]) * BIN < 110) continue;
+                        const m = s.segMean(g);
+                        if (m > 2.5 && (!best || m > best.m)) best = { s, g, m };
+                    }
+                }
+                if (best) this.sendPlow(best.s, best.g);
+                else this._sinceWinPlow = 35;
             }
         }
         this._stepPlow(dt);
@@ -532,9 +676,17 @@ export class SnowScene {
 
     // the plow visits the deepest window (falls back to the ground)
     sendPlowToWindow() {
-        const wins = this._surfaces.filter(s => s !== this._ground && s.width > 260);
-        wins.sort((a, b) => b.mean - a.mean);
-        this.sendPlow(wins[0] ?? this._ground);
+        let best = null;
+        for (const s of this._surfaces) {
+            if (s === this._ground) continue;
+            for (const g of s.segments()) {
+                if ((g[1] - g[0]) * BIN < 110) continue;
+                const m = s.segMean(g);
+                if (!best || m > best.m) best = { s, g, m };
+            }
+        }
+        if (best) this.sendPlow(best.s, best.g);
+        else this.sendPlow(this._ground);
     }
 
     // test hook: a quick look at state
@@ -546,6 +698,8 @@ export class SnowScene {
             winMeans: [...this._windows.values()].map(r => r.surface.mean.toFixed(1)),
             plow: this._plow ? Math.round(this._plow.x) : null,
             gaps: this._gaps.map(g => g.map(Math.round)),
+            trees: this._trees.map(t => (t.on ? Math.round(t.x) : null)),
+            sleigh: this._flight ? Math.round(this._flight.x) : null,
         };
     }
 
@@ -558,6 +712,7 @@ export class SnowScene {
         this._windows.clear();
         this._ground.destroy();
         this._deco.destroy();
+        this._sleigh.destroy();
         this._layer.destroy();
         this._chunks = [];
         this._flakes = [];
