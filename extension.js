@@ -124,11 +124,12 @@ export default class XmasSnowExtension extends Extension {
 
     // Headless self-test: screenshots at a few moments, then a 'done' file.
     _runTest(dir) {
-        const shots = [[5, 'reindeer'], [9, 'snow'], [13, 'plow'], [16, 'plow2'], [19.5, 'winplow'], [21.5, 'winplow2'], [24, 'after']];
+        const shots = [[5, 'reindeer'], [7, 'gift'], [10, 'snow'], [13, 'push'], [15, 'dig1'], [16.2, 'dig2'],
+            [17.4, 'dig3'], [20, 'leave'], [26, 'gdig1'], [27.3, 'gdig2'], [31, 'after']];
         let placed = false;
         const t0 = GLib.get_monotonic_time();
         const shooter = new Shell.Screenshot();
-        let i = 0, plowed = false;
+        let i = 0, step = 0;
         this._testId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             const t = (GLib.get_monotonic_time() - t0) / 1e6;
             if (!placed && t > 1.5) {
@@ -139,19 +140,26 @@ export default class XmasSnowExtension extends Extension {
                     if (title === 'Terminal') w.move_frame(true, 750, 200);
                 }
             }
-            if (!plowed && t > 11 && this._scene) {
-                plowed = true;
-                this._scene.sendPlow();
+            const sc = this._scene;
+            if (!this._gifted && t > 2 && sc) {
+                this._gifted = true;
+                sc.dropGift(1000, 40);
+                sc.dropGift(1300, 700);
             }
-            if (plowed === true && t > 18 && this._scene) {
-                plowed = 2;
-                this._scene._endPlow();
-                const sc = this._scene;
-                // prefer a partly covered window, to watch the plow use only its open side
+            if (step === 0 && t > 11 && sc) {
+                step = 1;
+                // a partly covered window: plow pushes toward the open side, digs, leaves
                 const part = sc._surfaces.find(x => x !== sc._ground &&
                     x.segments().some(g => g[0] === 0 && g[1] < x.h.length));
                 if (part) sc.sendPlow(part, part.segments().find(g => g[0] === 0));
                 else sc.sendPlowToWindow();
+            }
+            if (step === 1 && t > 23 && sc) {
+                step = 2;
+                sc._endPlow();
+                sc.sendPlow();
+                const p = sc._plow;
+                if (p) p.x = p.stop - p.dir * 400;   // skip most of the long drive
             }
             if (i < shots.length && t >= shots[i][0]) {
                 const name = shots[i++][1];

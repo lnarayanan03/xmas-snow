@@ -3,11 +3,12 @@
 
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
+import Graphene from 'gi://Graphene';
 import Meta from 'gi://Meta';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import { drawFlake, drawPile, drawPine, drawPlow, drawLightString, drawSleigh } from './draw.js';
+import { drawFlake, drawPile, drawPine, drawPlow, drawLightString, drawSleigh, drawGiftBox } from './draw.js';
 
 const BIN = 4;                 // pile resolution, px
 const WIN_AREA_H = 44;         // drawing room above a window's top edge (plow)
@@ -170,7 +171,7 @@ class Surface {
             }
             cr.pushGroup();
             drawPlow(cr, p.x - this.x0, baseY - Math.min(4, this.heightAt(p.x) > 0 ? 2 : 0),
-                p.dir, p.scale, this.t, p.mound);
+                p.dir, p.scale, this.t, p.mound, p.lift, p.tip, p.load);
             cr.popGroupToSource();
             cr.paintWithAlpha(p.alpha);
             cr.restore();
@@ -200,6 +201,7 @@ export class SnowScene {
         this._sinceWinPlow = 0;
         this._windows = new Map();   // window id -> { surface, rect }
         this._chunks = [];
+        this._gifts = [];
 
         // Layer over the windows, under the top bar, menus and notifications.
         this._layer = new Clutter.Actor({ reactive: false, x: mon.x, y: mon.y, width: mon.width, height: mon.height });
@@ -273,7 +275,9 @@ export class SnowScene {
         const dir = -this._lastDir;
         this._lastDir = dir;
         const W = this._W, w = this._sleighW;
-        this._flight = { dir, x: dir > 0 ? -w : W, end: dir > 0 ? W : -w, speed: 130, paintIn: 0 };
+        this._flight = { dir, x: dir > 0 ? -w : W, end: dir > 0 ? W : -w, speed: 130, paintIn: 0,
+            // now and then a present slips out of the sack somewhere along the way
+            dropAt: Math.random() < 0.5 ? W * (0.15 + Math.random() * 0.7) : null };
         this._sleigh.visible = true;
     }
 
@@ -302,7 +306,59 @@ export class SnowScene {
             f.paintIn = 1 / 20;
             this._sleigh.queue_repaint();
         }
+        if (f.dropAt !== null && Math.abs(f.x + this._sleighW / 2 - f.dropAt) < 8) {
+            f.dropAt = null;
+            this.dropGift(f.x + (f.dir > 0 ? 8 : this._sleighW - 16) * this._sleighS, y + this._panelH * 0.7);
+        }
         if (f.dir > 0 ? f.x >= f.end : f.x <= f.end) this._endFlight();
+    }
+
+    // ---------- presents ----------
+
+    // A present tumbles down and rests in the snow for a while. Purely decorative:
+    // not reactive, so clicks go straight through to whatever is underneath.
+    dropGift(x = this._W * (0.2 + Math.random() * 0.6), y = this._panelH) {
+        if (this._gifts.length >= 3) return;
+        const w = Math.round(8 + Math.random() * 3);
+        const colour = Math.floor(Math.random() * 4);
+        const area = new St.DrawingArea({ reactive: false, width: w + 4, height: w + 4,
+            pivot_point: new Graphene.Point({ x: 0.5, y: 0.5 }) });
+        paintOnce(area, cr => drawGiftBox(cr, 2, 2, w, colour));
+        this._surfaceLayer.add_child(area);
+        this._gifts.push({ area, w, x, y, vy: 25, spin: (Math.random() - 0.5) * 160,
+            angle: 0, phase: Math.random() * 6, landed: false, life: 45 });
+    }
+
+    _stepGifts(dt) {
+        for (let i = this._gifts.length - 1; i >= 0; i--) {
+            const g = this._gifts[i];
+            if (!g.landed) {
+                g.vy = Math.min(70, g.vy + 40 * dt);       // drifts down, not a plummet
+                g.y += g.vy * dt;
+                g.x += Math.sin(this._t * 1.4 + g.phase) * 14 * dt;
+                g.angle += g.spin * dt;
+                const floor = this._H - Math.max(0, this._ground.heightAt(g.x)) - g.w * 0.45;
+                if (g.y >= floor) {
+                    g.y = floor;
+                    g.landed = true;
+                    g.angle = (Math.random() - 0.5) * 16;   // settles a little askew
+                    for (let k = 0; k < 4; k++)
+                        this._chunk(g.x, floor + g.w * 0.3, (Math.random() - 0.5) * 60, -40 - Math.random() * 40, 2);
+                }
+            } else {
+                // sits in the snow, gets dusted over, then quietly fades away
+                g.y = this._H - Math.max(0, this._ground.heightAt(g.x)) - g.w * 0.45;
+                g.life -= dt;
+                g.area.opacity = Math.round(255 * Math.min(1, Math.max(0, g.life / 4)));
+                if (g.life <= 0) {
+                    g.area.destroy();
+                    this._gifts.splice(i, 1);
+                    continue;
+                }
+            }
+            g.area.rotation_angle_z = g.angle;
+            g.area.set_position(Math.round(g.x - g.w / 2 - 2), Math.round(g.y - g.w / 2 - 2));
+        }
     }
 
     // ---------- flakes ----------
@@ -322,7 +378,7 @@ export class SnowScene {
     }
 
     _buildFlakes() {
-        this._flakeLayer.destroy_all_children();
+        for (const f of this._flakes ?? []) f.area.destroy();
         this._flakes = [];
         const k = Math.min(2.2, Math.max(0.6, this._settings.get_double('flake-size')));
         this._cfg = INTENSITY[this._settings.get_int('intensity')] ?? INTENSITY[1];
@@ -479,16 +535,21 @@ export class SnowScene {
             return edge === 'L' ? A + 26 : B - 26;
         };
         const start = dir > 0 ? pos('L', openL) : pos('R', openR);
-        const end = dir > 0 ? pos('R', openR) : pos('L', openL);
+        const exitOpen = ground || (dir > 0 ? openR : openL);
+        // push until the blade's heap sits right at the far edge, then dig it out
+        const reach = 58 * scale;                           // blade + heap in front of x
+        const stop = dir > 0 ? B - reach : A + reach;
+        // with an open (or screen) edge ahead it drives on out; otherwise it backs out
+        const exit = exitOpen ? (dir > 0 ? pos('R', openR) : pos('L', openL)) : start;
         this._plow = {
-            surface, dir, scale, seg,
-            x: start, start, end,
+            surface, dir, scale, seg, ground,
+            x: start, start, stop, exit, exitOpen,
+            phase: 'push', pt: 0, scoops: 0, scoop: 0,
             speed: ground ? 90 : 70,
-            mound: 0,
+            mound: 0, load: 0, lift: 0, tip: 0,
             alpha: 1,
             fadeStart: !ground && (dir > 0 ? openL : openR),
-            fadeEnd: !ground && (dir > 0 ? openR : openL),
-            tumble: !ground && (dir > 0 ? openR : openL),
+            fadeExit: !ground && exitOpen,
             clip: ground || (openL && openR) ? null : [A, B],
         };
         surface.plow = this._plow;
@@ -503,15 +564,10 @@ export class SnowScene {
         this._plow = null;
     }
 
-    _stepPlow(dt) {
-        const p = this._plow;
-        if (!p) return;
+    // clear what the blade sweeps between two x positions into the heap
+    _sweep(p, x0, x1) {
         const s = p.surface;
-        const prevBlade = p.x + p.dir * 36 * p.scale;
-        p.x += p.dir * p.speed * dt;
-        const blade = p.x + p.dir * 36 * p.scale;
-        // scoop up everything the blade passed over, leave a thin layer
-        const a = Math.min(prevBlade, blade), b = Math.max(prevBlade, blade);
+        const a = Math.min(x0, x1), b = Math.max(x0, x1);
         for (let x = a; x <= b + BIN; x += BIN) {
             const i = Math.floor((x - s.x0) / BIN);
             if (i < p.seg[0] || i >= p.seg[1]) continue;
@@ -520,25 +576,80 @@ export class SnowScene {
                 s.h[i] = 0.5;
             }
         }
-        // spray off the blade
-        if (p.mound > 10 && Math.random() < dt * 5) {
-            this._chunk(blade + p.dir * 8, s.top - 8 * p.scale - Math.random() * 10,
-                p.dir * (40 + Math.random() * 60), -60 - Math.random() * 80, 2 + Math.random() * 2);
+    }
+
+    _stepPlow(dt) {
+        const p = this._plow;
+        if (!p) return;
+        const s = p.surface;
+        const ease = v => v * v * (3 - 2 * v);
+        p.pt += dt;
+
+        if (p.phase === 'push') {
+            const prevBlade = p.x + p.dir * 36 * p.scale;
+            p.x += p.dir * p.speed * dt;
+            if (p.dir > 0 ? p.x >= p.stop : p.x <= p.stop) p.x = p.stop;
+            const blade = p.x + p.dir * 36 * p.scale;
+            // at the end, the blade also takes what lies under the heap up to the edge
+            this._sweep(p, prevBlade, p.x === p.stop ? blade + p.dir * 24 * p.scale : blade);
+            if (p.mound > 10 && Math.random() < dt * 4) {
+                this._chunk(blade + p.dir * 8, s.top - 8 * p.scale - Math.random() * 8,
+                    p.dir * (30 + Math.random() * 40), -50 - Math.random() * 60, 2 + Math.random() * 1.5);
+            }
+            if (p.x === p.stop) {
+                p.phase = p.mound > 1 ? 'dig' : 'leave';
+                p.scoops = p.mound < 25 ? 1 : p.mound < 90 ? 2 : 3;
+                p.perScoop = p.mound / p.scoops;
+                p.scoop = 0;
+                p.pt = 0;
+            }
+        } else if (p.phase === 'dig') {
+            // one bucket: scoop (0-.35s) raise (-1.1) tip & dump (-1.5) lower (-2.0)
+            const t = p.pt;
+            if (t < 0.35) {
+                const take = Math.min(p.mound, p.perScoop * dt / 0.35);
+                p.mound -= take; p.load += take;
+                p.lift = 0; p.tip = 0;
+            } else if (t < 1.1) {
+                p.lift = ease((t - 0.35) / 0.75);
+            } else if (t < 1.5) {
+                p.lift = 1;
+                p.tip = ease((t - 1.1) / 0.4);
+                if (p.load > 0 && p.tip > 0.4) this._dump(p);
+            } else if (t < 2.0) {
+                p.tip = 1 - ease((t - 1.5) / 0.5);
+                p.lift = 1 - ease((t - 1.5) / 0.5);
+            } else {
+                p.lift = 0; p.tip = 0; p.pt = 0;
+                if (++p.scoop >= p.scoops) { p.mound = 0; p.phase = 'leave'; }
+            }
+        } else {
+            // drive on out of the open edge, or reverse back the way it came
+            const d = p.exit > p.x ? 1 : -1;
+            p.x += d * p.speed * (p.exitOpen ? 1 : 1.3) * dt;
+            if (d > 0 ? p.x >= p.exit : p.x <= p.exit) { this._endPlow(); return; }
         }
-        const done = p.dir > 0 ? p.x >= p.end : p.x <= p.end;
+
         // on an open window edge it fades in/out; under a covering window it is clipped
         const fs = p.fadeStart ? Math.abs(p.x - p.start) / 40 : 1;
-        const fe = p.fadeEnd ? Math.abs(p.end - p.x) / 40 : 1;
-        p.alpha = Math.max(0, Math.min(1, fs, fe));
+        const fe = p.phase === 'leave' && (p.exitOpen ? p.fadeExit : p.fadeStart)
+            ? Math.abs(p.exit - p.x) / 40 : 1;
+        p.alpha = Math.max(0, Math.min(1, p.phase === 'push' ? fs : 1, fe));
         s.dirty = true;
-        if (done) {
-            if (p.tumble) {
-                // the pushed heap tumbles off the window's edge
-                for (let k = 0; k < Math.min(8, 2 + p.mound / 30); k++)
-                    this._chunk(p.x + p.dir * 40 * p.scale, s.top - 4, p.dir * (20 + Math.random() * 50), -30 - Math.random() * 50, 2 + Math.random() * 2);
-            }
-            this._endPlow();
-        }
+    }
+
+    // the raised bucket tips its load out past the edge
+    _dump(p) {
+        const s = p.surface;
+        const lipX = p.x + p.dir * 44 * p.scale;
+        const lipY = s.top - (22 + 16 * p.lift) * p.scale;
+        const n = Math.min(14, 3 + Math.round(p.load / 6));
+        const far = p.ground ? 1.8 : 1;      // the ground heap is flung off-screen
+        for (let k = 0; k < n; k++)
+            this._chunk(lipX + p.dir * Math.random() * 6, lipY - Math.random() * 4,
+                p.dir * (60 + Math.random() * 70) * far, -70 - Math.random() * 90,
+                2 + Math.random() * 1.5);
+        p.load = 0;
     }
 
     // ---------- panel decoration ----------
@@ -603,6 +714,7 @@ export class SnowScene {
             this._deco.queue_repaint();
         }
         if (this._deco.visible) this._stepFlight(dt);
+        this._stepGifts(dt);
         if (this._hidden) return;
 
         this._refreshIn -= dt;

@@ -207,26 +207,47 @@ export function drawLightString(cr, x0, x1, y, t, spacing = 26) {
 
 // The little snowplow. (x, baseY) = middle of the wheels on the ground,
 // dir = +1 drives right, -1 left. mound = snow being pushed (px of height).
-export function drawPlow(cr, x, baseY, dir, s, t, mound) {
+export function drawPlow(cr, x, baseY, dir, s, t, mound, lift = 0, tip = 0, load = 0) {
     cr.save();
     cr.translate(x, baseY);
     cr.scale(dir * s, s);
     // now drawing facing right, ground at y = 0, ~70 px long, 40 px tall
 
-    // pushed snow heap in front of the blade
-    if (mound > 0.5) {
-        const mh = Math.min(30, 4 + Math.sqrt(mound) * 1.5);
+    const heap = (x0, mh) => {
         const g = new Cairo.LinearGradient(0, -mh, 0, 0);
         g.addColorStopRGBA(0, 1, 1, 1, 1);
         g.addColorStopRGBA(1, 0.8, 0.87, 0.97, 1);
         cr.setSource(g);
-        cr.moveTo(36, 0);
-        cr.curveTo(38, -mh * 1.1, 52 + mh * 0.4, -mh, 58 + mh * 0.9, 0);
+        cr.moveTo(x0, 0);
+        cr.curveTo(x0 + 2, -mh * 1.1, x0 + 16 + mh * 0.4, -mh, x0 + 22 + mh * 0.9, 0);
         cr.closePath();
         cr.fill();
+    };
+    // pushed snow heap in front of the blade, left on the ground while digging
+    if (mound > 0.5) heap(lift > 0 ? 38 : 36, Math.min(30, 4 + Math.sqrt(mound) * 1.5));
+
+    // lift arm from the body up to the blade
+    const up = lift * 16;
+    if (up > 0.5) {
+        cr.setSourceRGBA(0.25, 0.25, 0.28, 1);
+        cr.setLineWidth(2.5);
+        cr.moveTo(14, -12); cr.lineTo(31, -10 - up);
+        cr.stroke();
     }
 
-    // blade
+    // blade / bucket: rises and tips forward to dump
+    cr.save();
+    cr.translate(33, -10 - up);
+    cr.rotate(tip * 0.9);
+    cr.translate(-33, 10);
+    if (load > 0.5) {
+        cr.save();
+        const mh = Math.min(16, 5 + Math.sqrt(load) * 1.4);
+        cr.translate(35, 1);
+        cr.scale(0.6, 1);
+        heap(0, mh);
+        cr.restore();
+    }
     cr.setSourceRGBA(0.98, 0.78, 0.1, 1);
     cr.moveTo(30, -22);
     cr.curveTo(38, -18, 39, -6, 36, 1);
@@ -234,9 +255,10 @@ export function drawPlow(cr, x, baseY, dir, s, t, mound) {
     cr.curveTo(34, -6, 33, -15, 27, -19);
     cr.closePath();
     cr.fill();
+    cr.restore();
     cr.setSourceRGBA(0.2, 0.2, 0.2, 1);
     cr.setLineWidth(2);
-    cr.moveTo(18, -8); cr.lineTo(31, -10);
+    cr.moveTo(18, -8); cr.lineTo(31, -10 - up);
     cr.stroke();
 
     // body
@@ -358,6 +380,39 @@ export function drawSleigh(cr, x, y, s, t, team = 4) {
     cr.rectangle(2, -9, 25, 1.2);
     cr.fill();
 
+    // presents peeking out of the sack
+    drawGiftBox(cr, 2, -25, 5.5, 0);
+    drawGiftBox(cr, 8, -23.5, 4.5, 1);
+
+    // Santa: red coat, white beard, floppy hat, holding the reins
+    cr.setSourceRGBA(0.82, 0.1, 0.1, 1);
+    cr.arc(21, -15, 4.6, Math.PI, 0);
+    cr.fill();
+    cr.setSourceRGBA(0.95, 0.82, 0.7, 1);          // face
+    cr.arc(21.5, -21.2, 2.6, 0, TAU);
+    cr.fill();
+    cr.setSourceRGBA(1, 1, 1, 1);                  // beard
+    cr.moveTo(18.8, -20.5);
+    cr.curveTo(19, -15.5, 24, -15.5, 24.2, -20.5);
+    cr.closePath();
+    cr.fill();
+    cr.setSourceRGBA(0.82, 0.1, 0.1, 1);           // hat flops back
+    cr.moveTo(18.6, -22.6);
+    cr.curveTo(19.5, -27.5, 15, -27, 14, -24.5);
+    cr.lineTo(24.4, -22.6);
+    cr.closePath();
+    cr.fill();
+    cr.setSourceRGBA(1, 1, 1, 1);
+    cr.rectangle(18.4, -23.4, 6.2, 1.5);           // hat trim
+    cr.fill();
+    cr.arc(14, -24.3, 1.3, 0, TAU);                // pompom
+    cr.fill();
+    cr.setSourceRGBA(0.82, 0.1, 0.1, 1);           // arm to the reins
+    cr.setLineWidth(1.8);
+    cr.moveTo(23, -15.5);
+    cr.lineTo(28, -14);
+    cr.stroke();
+
     for (let k = 0; k < team; k++) {
         const dx = deerX(k), dy = -10 + bob(k);
         const ph = t * 9 + k * 1.3;
@@ -420,4 +475,32 @@ export function drawSleigh(cr, x, y, s, t, team = 4) {
         cr.fill();
     }
     cr.restore();
+}
+
+const GIFT_COLOURS = [
+    [[0.85, 0.15, 0.18], [0.98, 0.82, 0.3]],   // red, gold ribbon
+    [[0.15, 0.5, 0.75], [0.95, 0.95, 0.98]],   // blue, white ribbon
+    [[0.18, 0.55, 0.28], [0.9, 0.2, 0.2]],     // green, red ribbon
+    [[0.95, 0.75, 0.2], [0.75, 0.15, 0.35]],   // gold, plum ribbon
+];
+
+// A little wrapped present, top-left at (x, y), side `w` px.
+export function drawGiftBox(cr, x, y, w, colour = 0) {
+    const [box, rib] = GIFT_COLOURS[colour % GIFT_COLOURS.length];
+    const r = Math.max(0.6, w * 0.12);
+    cr.setSourceRGBA(...box, 1);
+    roundRect(cr, x, y + w * 0.18, w, w * 0.82, r);
+    cr.fill();
+    cr.setSourceRGBA(box[0] * 0.8, box[1] * 0.8, box[2] * 0.8, 1);   // lid
+    cr.rectangle(x - w * 0.06, y + w * 0.12, w * 1.12, w * 0.24);
+    cr.fill();
+    cr.setSourceRGBA(...rib, 1);
+    cr.rectangle(x + w * 0.42, y + w * 0.12, w * 0.16, w * 0.88);
+    cr.fill();
+    cr.rectangle(x, y + w * 0.5, w, w * 0.14);
+    cr.fill();
+    // bow
+    cr.arc(x + w * 0.36, y + w * 0.08, w * 0.13, 0, TAU);
+    cr.arc(x + w * 0.64, y + w * 0.08, w * 0.13, 0, TAU);
+    cr.fill();
 }
