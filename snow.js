@@ -234,6 +234,8 @@ export class SnowScene {
         });
         ui.insert_child_above(this._sleigh, this._deco);
         this._flight = null;
+        this._lastDir = Math.random() < 0.5 ? 1 : -1;   // flights alternate L->R, R->L
+        this._readSpeed();
         this._nextFlight = GLib.getenv('XMAS_SNOW_TEST') ? 2 : 25;
 
         this._buildFlakes();
@@ -242,6 +244,8 @@ export class SnowScene {
             [this._settings, this._settings.connect('changed::intensity', () => this._buildFlakes())],
             [this._settings, this._settings.connect('changed::panel-trees', () => this._deco.queue_repaint())],
             [this._settings, this._settings.connect('changed::reindeer', () => this._endFlight())],
+            [this._settings, this._settings.connect('changed::flake-size', () => this._queueRebuild())],
+            [this._settings, this._settings.connect('changed::fall-speed', () => this._readSpeed())],
             [Main.overview, Main.overview.connect('showing', () => this._updateVisible())],
             [Main.overview, Main.overview.connect('hidden', () => this._updateVisible())],
             [global.display, global.display.connect('in-fullscreen-changed', () => this._updateVisible())],
@@ -266,7 +270,8 @@ export class SnowScene {
 
     sendReindeer() {
         if (this._flight || !this._deco.visible) return;
-        const dir = Math.random() < 0.6 ? 1 : -1;
+        const dir = -this._lastDir;
+        this._lastDir = dir;
         const W = this._W, w = this._sleighW;
         this._flight = { dir, x: dir > 0 ? -w : W, end: dir > 0 ? W : -w, speed: 130, paintIn: 0 };
         this._sleigh.visible = true;
@@ -302,16 +307,31 @@ export class SnowScene {
 
     // ---------- flakes ----------
 
+    _readSpeed() {
+        this._speed = Math.min(2, Math.max(0.4, this._settings.get_double('fall-speed')));
+    }
+
+    // slider drags fire many changes: rebuild the specks once it settles
+    _queueRebuild() {
+        if (this._rebuildId) GLib.source_remove(this._rebuildId);
+        this._rebuildId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 250, () => {
+            this._rebuildId = 0;
+            this._buildFlakes();
+            return GLib.SOURCE_REMOVE;
+        });
+    }
+
     _buildFlakes() {
         this._flakeLayer.destroy_all_children();
         this._flakes = [];
+        const k = Math.min(2.2, Math.max(0.6, this._settings.get_double('flake-size')));
         this._cfg = INTENSITY[this._settings.get_int('intensity')] ?? INTENSITY[1];
         for (let i = 0; i < this._cfg.count; i++) {
             const r = Math.random();
             // depth 0 = far (faintest, never lands), 2 = near
             const depth = r < 0.45 ? 0 : r < 0.82 ? 1 : 2;
             const d = DEPTH[depth];
-            const size = d.size[0] + Math.random() * (d.size[1] - d.size[0]);
+            const size = k * (d.size[0] + Math.random() * (d.size[1] - d.size[0]));
             const area = new St.DrawingArea({
                 reactive: false, width: Math.ceil(size) + 1, height: Math.ceil(size) + 1,
                 opacity: Math.round(d.opacity * (0.7 + Math.random() * 0.4)),
@@ -602,8 +622,8 @@ export class SnowScene {
         const mass = this._cfg.mass * this._fast;
         for (const f of this._flakes) {
             const prevY = f.y;
-            f.y += f.vy * dt;
-            f.x += (this._wind * (0.5 + f.depth * 0.35) + Math.sin(this._t * f.freq + f.phase) * f.sway) * dt;
+            f.y += f.vy * this._speed * dt;
+            f.x += (this._wind * (0.5 + f.depth * 0.35) + Math.sin(this._t * f.freq + f.phase) * f.sway) * Math.sqrt(this._speed) * dt;
             if (f.depth > 0) {
                 for (const s of this._surfaces) {
                     if (f.x < s.x0 || f.x >= s.x0 + s.width) continue;
@@ -704,6 +724,8 @@ export class SnowScene {
     }
 
     destroy() {
+        if (this._rebuildId) GLib.source_remove(this._rebuildId);
+        this._rebuildId = 0;
         this._timeline?.stop();
         this._timeline = null;
         for (const [obj, id] of this._sigs) obj.disconnect(id);

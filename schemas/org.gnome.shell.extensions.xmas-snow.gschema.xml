@@ -6,5 +6,9 @@
       <summary>0 flurries, 1 snowfall, 2 Buffalo lake-effect</summary></key>
     <key name="panel-trees" type="b"><default>true</default><summary>Pine trees and lights in the top bar</summary></key>
     <key name="reindeer" type="b"><default>true</default><summary>Reindeer fly across the top bar now and then</summary></key>
+    <key name="flake-size" type="d"><default>1.4</default><range min="0.6" max="2.2"/>
+      <summary>Snowflake size (1 = dust-fine specks)</summary></key>
+    <key name="fall-speed" type="d"><default>1.0</default><range min="0.4" max="2.0"/>
+      <summary>How fast the snow falls</summary></key>
   </schema>
 </schemalist>

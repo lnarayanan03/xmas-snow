@@ -6,12 +6,32 @@ import Gio from 'gi://Gio';
 import Shell from 'gi://Shell';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
+import { Slider } from 'resource:///org/gnome/shell/ui/slider.js';
+import St from 'gi://St';
 import { QuickMenuToggle, SystemIndicator } from 'resource:///org/gnome/shell/ui/quickSettings.js';
 import { Extension } from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import { SnowScene } from './snow.js';
 
 const LEVELS = ['Flurries', 'Snowfall', 'Buffalo lake-effect'];
+
+// A labelled slider row bound to a double setting in [min, max].
+function sliderItem(settings, key, label, min, max) {
+    const item = new PopupMenu.PopupBaseMenuItem({ activate: false });
+    item.add_child(new St.Label({ text: label, y_align: 2 /* center */, style: 'min-width: 4.5em;' }));
+    const slider = new Slider(0);
+    slider.x_expand = true;
+    const sync = () => { slider.value = (settings.get_double(key) - min) / (max - min); };
+    sync();
+    const sid = settings.connect(`changed::${key}`, sync);
+    slider.connect('notify::value', () => {
+        const v = Math.round((min + slider.value * (max - min)) * 100) / 100;
+        if (Math.abs(v - settings.get_double(key)) > 0.005) settings.set_double(key, v);
+    });
+    item.add_child(slider);
+    item.connect('destroy', () => settings.disconnect(sid));
+    return item;
+}
 
 const SnowToggle = GObject.registerClass(
 class SnowToggle extends QuickMenuToggle {
@@ -30,6 +50,9 @@ class SnowToggle extends QuickMenuToggle {
             this.menu.addMenuItem(item);
             return item;
         });
+        this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
+        this.menu.addMenuItem(sliderItem(this._settings, 'flake-size', 'Size', 0.6, 2.2));
+        this.menu.addMenuItem(sliderItem(this._settings, 'fall-speed', 'Speed', 0.4, 2.0));
         this.menu.addMenuItem(new PopupMenu.PopupSeparatorMenuItem());
         const trees = new PopupMenu.PopupSwitchMenuItem('Trees & lights in top bar',
             this._settings.get_boolean('panel-trees'));
