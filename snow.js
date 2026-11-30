@@ -3,25 +3,31 @@
 
 import Clutter from 'gi://Clutter';
 import GLib from 'gi://GLib';
-import Graphene from 'gi://Graphene';
 import Meta from 'gi://Meta';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import { drawFlake, drawPile, drawPine, drawPlow, drawLightString, rand } from './draw.js';
+import { drawFlake, drawPile, drawPine, drawPlow, drawLightString } from './draw.js';
 
 const BIN = 4;                 // pile resolution, px
-const WIN_AREA_H = 60;         // drawing room above a window's top edge
-const GROUND_AREA_H = 170;     // drawing room at the bottom of the screen
-const WIN_MAX = 22;            // deepest snow on a window, px
-const GROUND_MAX = 60;         // deepest snow on the ground, px
-const MAX_CHUNKS = 70;
+const WIN_AREA_H = 44;         // drawing room above a window's top edge (plow)
+const GROUND_AREA_H = 64;      // drawing room at the bottom of the screen (plow)
+const WIN_MAX = 5;             // deepest snow on a window, px: a fine dusting
+const GROUND_MAX = 12;         // deepest snow on the ground, px
+const MAX_CHUNKS = 40;
 
-// [flake count, landing mass, wind strength] per intensity
+// Snow is fine dust: barely-there specks you notice only when you look.
+// [speck count, landing mass, wind strength] per intensity
 const INTENSITY = [
-    { count: 90, mass: 2.2, wind: 18, big: 0.25 },
-    { count: 180, mass: 3.0, wind: 30, big: 0.35 },
-    { count: 330, mass: 3.6, wind: 55, big: 0.45 },   // Buffalo lake-effect
+    { count: 120, mass: 0.35, wind: 6 },
+    { count: 220, mass: 0.5, wind: 10 },
+    { count: 360, mass: 0.7, wind: 16 },   // Buffalo lake-effect
+];
+// per depth (far, mid, near): size px, opacity, fall speed, sway
+const DEPTH = [
+    { size: [1.0, 1.6], opacity: 70, vy: 20, sway: 4 },
+    { size: [1.6, 2.3], opacity: 115, vy: 30, sway: 6 },
+    { size: [2.3, 3.0], opacity: 160, vy: 42, sway: 9 },
 ];
 
 function paintOnce(area, fn) {
@@ -49,7 +55,6 @@ class Surface {
         this.areaH = kind === 'ground' ? GROUND_AREA_H : WIN_AREA_H;
         this.dirty = true;
         this.lastPaint = 0;
-        this.trees = [];
         this.plow = null;
         this.t = 0;
         this.area = new St.DrawingArea({ reactive: false });
@@ -64,7 +69,6 @@ class Surface {
             this.h = new Float32Array(n);
             this.h.set(old.subarray(0, Math.min(n, old.length)));
             this.vis = new Uint8Array(n).fill(1);
-            this._makeTrees(width);
         }
         this.x0 = x0;
         this.top = top;
@@ -72,24 +76,6 @@ class Surface {
         this.area.set_position(x0, top - this.areaH);
         this.area.set_size(width, this.areaH);
         this.dirty = true;
-    }
-
-    _makeTrees(width) {
-        const seed = typeof this.id === 'number' ? this.id : 7;
-        if (this.kind === 'ground') {
-            this.trees = [
-                { f: 0.06, h: 120 }, { f: 0.13, h: 84 }, { f: 0.87, h: 104 }, { f: 0.95, h: 140 },
-            ].map((t, i) => ({ x: t.f * width, h: t.h, seed: i * 3 + 1, star: true }));
-        } else if (width > 320) {
-            this.trees = [0, 1].map(i => ({
-                x: (i ? 0.86 : 0.1 + 0.05 * rand(seed)) * width,
-                h: 30 + 10 * rand(seed + i * 5),
-                seed: seed + i,
-                star: i === 0,
-            }));
-        } else {
-            this.trees = [];
-        }
     }
 
     heightAt(x) {
@@ -119,8 +105,8 @@ class Surface {
         const h = this.h;
         for (let i = 1; i < h.length; i++) {
             const d = h[i] - h[i - 1];
-            if (Math.abs(d) > 1.2) {
-                const m = (Math.abs(d) - 1.2) * 0.35 * Math.sign(d);
+            if (Math.abs(d) > 0.6) {
+                const m = (Math.abs(d) - 0.6) * 0.35 * Math.sign(d);
                 h[i] -= m;
                 h[i - 1] += m;
             }
@@ -140,12 +126,6 @@ class Surface {
 
     _draw(cr) {
         const baseY = this.areaH;
-        for (const tr of this.trees) {
-            const b = Math.floor(tr.x / BIN);
-            if (b >= 0 && b < this.vis.length && !this.vis[b]) continue;
-            const s = this.kind === 'ground' ? 1 : 0.9;
-            drawPine(cr, tr.x, baseY + 2, tr.h * s, this.t, tr.seed, { star: tr.star });
-        }
         const hv = this.vis.every(v => v) ? this.h : this.h.map((v, i) => (this.vis[i] ? v : 0));
         drawPile(cr, hv, BIN, baseY, 0);
         const p = this.plow;
@@ -233,30 +213,24 @@ export class SnowScene {
         this._cfg = INTENSITY[this._settings.get_int('intensity')] ?? INTENSITY[1];
         for (let i = 0; i < this._cfg.count; i++) {
             const r = Math.random();
-            // depth 0 = far (small, slow, never lands), 2 = near (big crystals)
-            const depth = r < 0.35 ? 0 : r < 1 - this._cfg.big ? 1 : 2;
-            const size = depth === 0 ? 5 + Math.random() * 3
-                : depth === 1 ? 9 + Math.random() * 6
-                    : 16 + Math.random() * 12;
-            const kind = depth === 2 ? (Math.random() < 0.55 ? 1 : 2) : depth === 1 && Math.random() < 0.3 ? 2 : 0;
-            const seed = Math.random() * 1000;
+            // depth 0 = far (faintest, never lands), 2 = near
+            const depth = r < 0.45 ? 0 : r < 0.82 ? 1 : 2;
+            const d = DEPTH[depth];
+            const size = d.size[0] + Math.random() * (d.size[1] - d.size[0]);
             const area = new St.DrawingArea({
-                reactive: false, width: Math.ceil(size), height: Math.ceil(size),
-                pivot_point: new Graphene.Point({ x: 0.5, y: 0.5 }),
-                opacity: depth === 0 ? 150 : depth === 1 ? 225 : 255,
+                reactive: false, width: Math.ceil(size) + 1, height: Math.ceil(size) + 1,
+                opacity: Math.round(d.opacity * (0.7 + Math.random() * 0.4)),
             });
-            paintOnce(area, cr => drawFlake(cr, size, kind, seed));
+            paintOnce(area, cr => drawFlake(cr, size));
             this._flakeLayer.add_child(area);
             const f = {
                 area, size, depth,
                 x: Math.random() * this._W,
                 y: Math.random() * this._H,
-                vy: [42, 78, 112][depth] * (0.8 + Math.random() * 0.45),
+                vy: d.vy * (0.75 + Math.random() * 0.5),
                 phase: Math.random() * 6.28,
-                freq: 0.6 + Math.random() * 1.2,
-                sway: [8, 18, 28][depth] * (0.5 + Math.random()),
-                spin: kind === 1 ? (Math.random() - 0.5) * 70 : 0,
-                rot: Math.random() * 360,
+                freq: 0.3 + Math.random() * 0.6,
+                sway: d.sway * (0.5 + Math.random()),
             };
             this._flakes.push(f);
         }
@@ -340,8 +314,8 @@ export class SnowScene {
         if (this._chunks.length >= MAX_CHUNKS) return;
         const a = new St.Widget({
             reactive: false, width: size, height: size,
-            style: `background-color: rgba(255,255,255,0.97); border-radius: ${size}px;` +
-                'box-shadow: 0 0 3px rgba(40,60,90,0.35);',
+            opacity: 170,
+            style: `background-color: rgba(255,255,255,0.9); border-radius: ${size}px;`,
         });
         this._flakeLayer.add_child(a);
         this._chunks.push({ a, x, y, vx, vy, size });
@@ -353,8 +327,8 @@ export class SnowScene {
         for (let i = 0; i < n; i += 3) {
             const m = s.h[i];
             total += m;
-            if (m > 2 && Math.random() < 0.6)
-                this._chunk(s.x0 + i * BIN, s.top - m / 2, (Math.random() - 0.5) * 60, -20 - Math.random() * 60, 4 + Math.min(8, m / 2));
+            if (m > 1.5 && Math.random() < 0.35)
+                this._chunk(s.x0 + i * BIN, s.top - m / 2, (Math.random() - 0.5) * 40, -10 - Math.random() * 40, 2 + Math.min(2, m / 3));
         }
         s.clear();
     }
@@ -365,14 +339,14 @@ export class SnowScene {
         if (this._plow) return;
         const ground = surface === this._ground;
         const dir = Math.random() < 0.5 ? 1 : -1;
-        const scale = ground ? 1.05 : 0.68;
+        const scale = ground ? 0.8 : 0.55;
         const margin = ground ? -70 : 26;
         const start = dir > 0 ? surface.x0 + margin : surface.x0 + surface.width - margin;
         this._plow = {
             surface, dir, scale,
             x: start, start,
             end: dir > 0 ? surface.x0 + surface.width - margin : surface.x0 + margin,
-            speed: ground ? 165 : 115,
+            speed: ground ? 90 : 70,
             mound: 0,
             alpha: ground ? 1 : 0,
             fade: !ground,
@@ -401,15 +375,15 @@ export class SnowScene {
         for (let x = a; x <= b + BIN; x += BIN) {
             const i = Math.floor((x - s.x0) / BIN);
             if (i < 0 || i >= s.h.length) continue;
-            if (s.h[i] > 1.2) {
-                p.mound += s.h[i] - 1.2;
-                s.h[i] = 1.2;
+            if (s.h[i] > 0.5) {
+                p.mound += s.h[i] - 0.5;
+                s.h[i] = 0.5;
             }
         }
         // spray off the blade
-        if (p.mound > 20 && Math.random() < dt * 14) {
+        if (p.mound > 10 && Math.random() < dt * 5) {
             this._chunk(blade + p.dir * 8, s.top - 8 * p.scale - Math.random() * 10,
-                p.dir * (60 + Math.random() * 90), -90 - Math.random() * 120, 3 + Math.random() * 4);
+                p.dir * (40 + Math.random() * 60), -60 - Math.random() * 80, 2 + Math.random() * 2);
         }
         const done = p.dir > 0 ? p.x >= p.end : p.x <= p.end;
         if (p.fade) {
@@ -421,8 +395,8 @@ export class SnowScene {
         if (done) {
             if (s !== this._ground) {
                 // the pushed heap tumbles off the window's edge
-                for (let k = 0; k < Math.min(18, 3 + p.mound / 25); k++)
-                    this._chunk(p.x + p.dir * 40 * p.scale, s.top - 6, p.dir * (30 + Math.random() * 80), -40 - Math.random() * 80, 4 + Math.random() * 6);
+                for (let k = 0; k < Math.min(8, 2 + p.mound / 30); k++)
+                    this._chunk(p.x + p.dir * 40 * p.scale, s.top - 4, p.dir * (20 + Math.random() * 50), -30 - Math.random() * 50, 2 + Math.random() * 2);
             }
             this._endPlow();
         }
@@ -449,25 +423,14 @@ export class SnowScene {
         if (!this._settings.get_boolean('panel-trees')) return;
         const ph = this._panelH;
         for (const [a, b] of this._gaps) {
-            const room = b - a - 20;
-            if (room < 26) continue;
-            const n = Math.min(4, Math.floor(room / 30));
-            for (let i = 0; i < n; i++) {
-                const x = a + 10 + room * (i + 0.5) / n;
-                drawPine(cr, x, ph - 2, ph - 6, this._t, i * 5 + a, { star: true });
-            }
-            // little snow drift along the panel floor under the trees
-            cr.setSourceRGBA(1, 1, 1, 0.9);
-            const y = ph - 1;
-            cr.moveTo(a + 8, y);
-            for (let x = a + 8; x <= b - 8; x += 6)
-                cr.lineTo(x, y - 2 - 1.5 * Math.abs(Math.sin(x * 0.11)));
-            cr.lineTo(b - 8, ph);
-            cr.lineTo(a + 8, ph);
-            cr.closePath();
-            cr.fill();
+            // one small, quiet tree in the middle of each gap
+            if (b - a < 60) continue;
+            cr.pushGroup();
+            drawPine(cr, (a + b) / 2, ph - 3, Math.round(ph * 0.62), this._t, a, { star: true });
+            cr.popGroupToSource();
+            cr.paintWithAlpha(0.8);
         }
-        drawLightString(cr, 0, this._W, ph, this._t, 34);
+        drawLightString(cr, 0, this._W, ph, this._t, 90);
     }
 
     // ---------- main loop ----------
@@ -481,7 +444,7 @@ export class SnowScene {
         // decoration repaints a few times a second for the twinkle
         this._decoIn -= dt;
         if (this._decoIn <= 0 && this._deco.visible) {
-            this._decoIn = 0.2;
+            this._decoIn = 0.25;
             this._measureGaps();
             this._deco.queue_repaint();
         }
@@ -522,10 +485,6 @@ export class SnowScene {
             if (f.y > this._H + 20 || f.x < -150 || f.x > this._W + 150)
                 this._respawn(f);
             f.area.set_position(f.x - f.size / 2, f.y - f.size / 2);
-            if (f.spin) {
-                f.rot += f.spin * dt;
-                f.area.rotation_angle_z = f.rot;
-            }
         }
 
         // chunks: simple ballistic clumps that land on the ground pile
@@ -548,12 +507,12 @@ export class SnowScene {
         this._sinceGroundPlow += dt * this._fast;
         this._sinceWinPlow += dt * this._fast;
         if (!this._plow) {
-            if (this._sinceGroundPlow > 45 && this._ground.mean > 16)
+            if (this._sinceGroundPlow > 180 && this._ground.mean > 7)
                 this.sendPlow(this._ground);
-            else if (this._sinceWinPlow > 30) {
-                const deep = this._surfaces.filter(s => s !== this._ground && s.mean > 10 && s.width > 260);
+            else if (this._sinceWinPlow > 120) {
+                const deep = this._surfaces.filter(s => s !== this._ground && s.mean > 3 && s.width > 260);
                 if (deep.length) this.sendPlow(deep[0]);
-                else this._sinceWinPlow = 20;
+                else this._sinceWinPlow = 100;
             }
         }
         this._stepPlow(dt);
@@ -561,8 +520,8 @@ export class SnowScene {
         // repaint piles: often while the plow works, else a few times a second
         for (const s of this._surfaces) {
             s.t = this._t;
-            const every = s.plow ? 0 : s.trees.length ? 0.2 : 0.35;
-            if ((s.dirty || s.trees.length) && this._t - s.lastPaint >= every) {
+            const every = s.plow ? 0 : 0.4;
+            if (s.dirty && this._t - s.lastPaint >= every) {
                 s.settle();
                 s.dirty = false;
                 s.lastPaint = this._t;

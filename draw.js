@@ -17,59 +17,17 @@ export function rand(seed) {
     return x - Math.floor(x);
 }
 
-// One snowflake sprite, drawn once into its own DrawingArea.
-// kind 0: soft round puff, 1: six-arm crystal, 2: fluffy clump.
-export function drawFlake(cr, size, kind, seed) {
-    const c = size / 2;
-    cr.translate(c, c);
-    if (kind === 1) {
-        // Faint dark halo first, so crystals still read over white windows.
-        cr.setLineCap(Cairo.LineCap.ROUND);
-        for (const [w, rgba] of [[size * 0.16, [0.25, 0.35, 0.5, 0.28]], [size * 0.075, [1, 1, 1, 0.97]]]) {
-            cr.setLineWidth(w);
-            cr.setSourceRGBA(...rgba);
-            const r = c * 0.86;
-            for (let i = 0; i < 6; i++) {
-                const a = i * TAU / 6;
-                const ca = Math.cos(a), sa = Math.sin(a);
-                cr.moveTo(0, 0);
-                cr.lineTo(ca * r, sa * r);
-                // little side branches
-                for (const t of [0.45, 0.7]) {
-                    const bx = ca * r * t, by = sa * r * t, bl = r * (0.9 - t) * 0.75;
-                    for (const s of [-1, 1]) {
-                        const b = a + s * 0.85;
-                        cr.moveTo(bx, by);
-                        cr.lineTo(bx + Math.cos(b) * bl, by + Math.sin(b) * bl);
-                    }
-                }
-            }
-            cr.stroke();
-        }
-        cr.setSourceRGBA(1, 1, 1, 1);
-        cr.arc(0, 0, size * 0.09, 0, TAU);
-        cr.fill();
-        return;
-    }
-    if (kind === 2) {
-        // clump: a few overlapping puffs
-        for (let i = 0; i < 5; i++) {
-            const a = rand(seed + i) * TAU, d = c * 0.35 * rand(seed + i * 3);
-            puff(cr, Math.cos(a) * d, Math.sin(a) * d, c * (0.45 + 0.2 * rand(seed + i * 7)));
-        }
-        return;
-    }
-    puff(cr, 0, 0, c * 0.92);
-}
-
-function puff(cr, x, y, r) {
-    const g = new Cairo.RadialGradient(x, y - r * 0.2, 0, x, y, r);
+// One speck of dust-fine snow, drawn once into its own DrawingArea:
+// a bright core fading softly out, no outline.
+export function drawFlake(cr, size) {
+    const c = (Math.ceil(size) + 1) / 2;
+    const r = size / 2 + 0.4;
+    const g = new Cairo.RadialGradient(c, c, 0, c, c, r);
     g.addColorStopRGBA(0, 1, 1, 1, 1);
-    g.addColorStopRGBA(0.55, 1, 1, 1, 0.92);
-    g.addColorStopRGBA(0.8, 0.86, 0.92, 1, 0.55);
-    g.addColorStopRGBA(1, 0.6, 0.72, 0.9, 0);
+    g.addColorStopRGBA(0.5, 0.97, 0.98, 1, 0.75);
+    g.addColorStopRGBA(1, 0.9, 0.94, 1, 0);
     cr.setSource(g);
-    cr.arc(x, y, r, 0, TAU);
+    cr.arc(c, c, r, 0, TAU);
     cr.fill();
 }
 
@@ -101,20 +59,20 @@ export function drawPile(cr, heights, binW, baseY, x0 = 0) {
     cr.save();
     cr.translate(0, 1.5);
     path();
-    cr.setSourceRGBA(0.1, 0.18, 0.3, 0.25);
+    cr.setSourceRGBA(0.1, 0.18, 0.3, 0.08);
     cr.fill();
     cr.restore();
 
     path();
     const g = new Cairo.LinearGradient(0, baseY - peak, 0, baseY);
-    g.addColorStopRGBA(0, 1, 1, 1, 1);
-    g.addColorStopRGBA(0.6, 0.93, 0.96, 1, 1);
-    g.addColorStopRGBA(1, 0.78, 0.86, 0.97, 1);
+    g.addColorStopRGBA(0, 1, 1, 1, 0.8);
+    g.addColorStopRGBA(0.6, 0.95, 0.97, 1, 0.6);
+    g.addColorStopRGBA(1, 0.88, 0.92, 0.98, 0.35);
     cr.setSource(g);
     cr.fillPreserve();
-    // crisp sparkly top line
-    cr.setSourceRGBA(1, 1, 1, 1);
-    cr.setLineWidth(1.2);
+    // soft top line
+    cr.setSourceRGBA(1, 1, 1, 0.5);
+    cr.setLineWidth(0.8);
     cr.stroke();
 }
 
@@ -214,8 +172,8 @@ export function drawPine(cr, x, baseY, h, t, seed, { star = true, lights = true 
 export function drawLightString(cr, x0, x1, y, t, spacing = 26) {
     const n = Math.max(1, Math.floor((x1 - x0) / spacing));
     const step = (x1 - x0) / n;
-    cr.setSourceRGBA(0.08, 0.2, 0.1, 0.9);
-    cr.setLineWidth(1.2);
+    cr.setSourceRGBA(0.08, 0.2, 0.1, 0.45);
+    cr.setLineWidth(0.8);
     cr.moveTo(x0, y);
     for (let i = 0; i < n; i++) {
         const a = x0 + i * step, b = a + step;
@@ -226,21 +184,22 @@ export function drawLightString(cr, x0, x1, y, t, spacing = 26) {
         const bx = x0 + (i + 0.5) * step, by = y + 5.5;
         const c = BULBS[i % BULBS.length];
         // lights chase along the string
-        const on = 0.35 + 0.65 * Math.max(0, Math.sin(t * 3 - i * 0.9));
+        // slow, gentle breathing instead of a chase
+        const on = 0.4 + 0.6 * (0.5 + 0.5 * Math.sin(t * 0.8 - i * 1.7));
         const glow = new Cairo.RadialGradient(bx, by + 2, 0, bx, by + 2, 9);
-        glow.addColorStopRGBA(0, c[0], c[1], c[2], 0.6 * on);
+        glow.addColorStopRGBA(0, c[0], c[1], c[2], 0.22 * on);
         glow.addColorStopRGBA(1, c[0], c[1], c[2], 0);
         cr.setSource(glow);
         cr.arc(bx, by + 2, 9, 0, TAU);
         cr.fill();
-        cr.setSourceRGBA(0.15, 0.15, 0.15, 1);
-        cr.rectangle(bx - 1.5, by - 1, 3, 2.5);
+        cr.setSourceRGBA(0.15, 0.15, 0.15, 0.4);
+        cr.rectangle(bx - 1, by - 0.5, 2, 2);
         cr.fill();
-        cr.setSourceRGBA(c[0] * (0.45 + 0.55 * on), c[1] * (0.45 + 0.55 * on), c[2] * (0.45 + 0.55 * on), 1);
+        cr.setSourceRGBA(c[0], c[1], c[2], 0.35 + 0.45 * on);
         cr.save();
         cr.translate(bx, by + 3);
-        cr.scale(1, 1.45);
-        cr.arc(0, 0, 2.4, 0, TAU);
+        cr.scale(1, 1.4);
+        cr.arc(0, 0, 1.8, 0, TAU);
         cr.restore();
         cr.fill();
     }
