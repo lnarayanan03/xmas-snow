@@ -124,48 +124,49 @@ export default class XmasSnowExtension extends Extension {
 
     // Headless self-test: screenshots at a few moments, then a 'done' file.
     _runTest(dir) {
-        const shots = [[5, 'reindeer'], [7, 'gift'], [10, 'snow'], [13, 'push'], [15, 'dig1'], [16.2, 'dig2'],
-            [17.4, 'dig3'], [20, 'leave'], [26, 'gdig1'], [27.3, 'gdig2'], [29.45, 'drop1'], [30.0, 'drop2'], [30.6, 'drop3'], [31.6, 'after']];
+        const shots = [[10, 'snow'], [11.8, 'push'], [13.0, 'kick'], [13.5, 'fall'], [14.1, 'land'],
+            [15.0, 'drive'], [16.0, 'drop1'], [16.5, 'drop2'], [18.5, 'push2'], [20.5, 'beforeMove'],
+            [21.25, 'jolt1'], [21.6, 'jolt2'], [22.4, 'jolt3'], [24, 'after']];
         let placed = false;
         const t0 = GLib.get_monotonic_time();
         const shooter = new Shell.Screenshot();
         let i = 0, step = 0;
+        const win = title => global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === title);
         this._testId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             const t = (GLib.get_monotonic_time() - t0) / 1e6;
-            if (!placed && t > 1.5) {
+            if (!placed && t > 1.5 && win('Editor') && win('Terminal')) {
                 // Terminal covers the right part of the Editor's top edge
-                for (const a of global.get_window_actors()) {
-                    const w = a.meta_window, title = w.get_title();
-                    if (title === 'Editor') { placed = true; w.move_frame(true, 300, 300); }
-                    if (title === 'Terminal') w.move_frame(true, 750, 200);
-                }
+                placed = true;
+                win('Editor').move_frame(true, 300, 300);
+                win('Terminal').move_frame(true, 750, 200);
             }
             const sc = this._scene;
-            if (!this._gifted && t > 2 && sc) {
-                this._gifted = true;
-                sc.dropGift(1000, 40);
-                sc.dropGift(1300, 700);
-            }
             if (step === 0 && t > 11 && sc) {
                 step = 1;
-                // a partly covered window: plow pushes toward the open side, digs, leaves
+                // partly covered Editor: in from under Terminal, push to the open side, kick, drive off, fall
                 const part = sc._surfaces.find(x => x !== sc._ground &&
                     x.segments().some(g => g[0] === 0 && g[1] < x.h.length));
                 if (part) sc.sendPlow(part, part.segments().find(g => g[0] === 0));
-                else sc.sendPlowToWindow();
+                const p = sc._plow;
+                if (p) p.x = p.stop - p.dir * 50;
             }
-            if (step === 2 && t > 29 && sc) {
-                step = 3;
-                // close the Terminal: the snow on it should drop to the bottom
-                for (const a of global.get_window_actors())
-                    if (a.meta_window.get_title() === 'Terminal') a.meta_window.delete(global.get_current_time());
-            }
-            if (step === 1 && t > 23 && sc) {
+            if (step === 1 && t > 15.8 && sc) {
                 step = 2;
                 sc._endPlow();
-                sc.sendPlow();
-                const p = sc._plow;
-                if (p) p.x = p.stop - p.dir * 400;   // skip most of the long drive
+                // fully open Terminal: the truck is dropped in from above
+                const term = sc._surfaces.find(x => x !== sc._ground && x.segments().length === 1 &&
+                    x.segments()[0][0] === 0 && x.segments()[0][1] === x.h.length);
+                if (term) sc.sendPlow(term, term.segments()[0]);
+            }
+            if (step === 2 && t > 20.6 && sc) {
+                step = 3;
+                sc._endPlow();
+                // a quick drag to the right: snow should spill off the Terminal's left edge
+                this._dragX = 750;
+            }
+            if (step === 3 && this._dragX < 1050) {
+                this._dragX += 60;
+                win('Terminal')?.move_frame(true, this._dragX, 200);
             }
             if (i < shots.length && t >= shots[i][0]) {
                 const name = shots[i++][1];

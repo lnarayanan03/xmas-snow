@@ -16,6 +16,12 @@ const GROUND_AREA_H = 64;      // drawing room at the bottom of the screen (plow
 const WIN_MAX = 6;             // deepest snow on a window, px: a fine dusting
 const GROUND_MAX = 12;         // deepest snow on the ground, px
 const MAX_CHUNKS = 60;
+const MAX_GRAINS = 90;         // tiny bits: landing puffs, wind-blown surface snow
+
+// a standard normal sample (for the flutter noise)
+function gauss() {
+    return Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(6.2832 * Math.random());
+}
 
 // Snow is fine dust: barely-there specks you notice only when you look.
 // [speck count, landing mass, wind strength] per intensity
@@ -161,21 +167,6 @@ class Surface {
         // each exposed stretch is its own little pile
         for (const [a, e] of this.segments())
             drawPile(cr, this.h.subarray(a, e), BIN, baseY, a * BIN);
-        const p = this.plow;
-        if (p) {
-            cr.save();
-            if (p.clip) {
-                // the plow drives out from under / in under the covering window
-                cr.rectangle(p.clip[0] - this.x0, -100, p.clip[1] - p.clip[0], this.areaH + 200);
-                cr.clip();
-            }
-            cr.pushGroup();
-            drawPlow(cr, p.x - this.x0, baseY - Math.min(4, this.heightAt(p.x) > 0 ? 2 : 0),
-                p.dir, p.scale, this.t, p.mound, p.lift, p.tip, p.load);
-            cr.popGroupToSource();
-            cr.paintWithAlpha(p.alpha);
-            cr.restore();
-        }
     }
 
     destroy() {
@@ -206,6 +197,10 @@ export class SnowScene {
         this._quiet = 0;
         this._windows = new Map();   // window id -> { surface, rect }
         this._chunks = [];
+        this._grains = [];
+        this._grainPool = [];
+        this._breakIn = 8 + Math.random() * 14;   // next lump breaking off a window edge
+        this._driftIn = 0;
         this._gifts = [];
         this._falling = [];     // snow layers whose window just vanished
 
@@ -335,7 +330,7 @@ export class SnowScene {
                 fl.crumbIn = 0.05;
                 const b = Math.floor(Math.random() * s.h.length);
                 if (s.vis[b] && s.h[b] > 0.8)
-                    this._chunk(s.x0 + b * BIN, s.top - s.h[b], (Math.random() - 0.5) * 30, fl.vy * 0.7, 2);
+                    this._chunk(s.x0 + b * BIN, s.top - s.h[b], (Math.random() - 0.5) * 30, fl.vy * 0.7, 2, s);
             }
             const mid = s.x0 + s.width / 2;
             const floor = this._H - Math.max(0, this._ground.heightAt(mid));
@@ -434,14 +429,23 @@ export class SnowScene {
             });
             paintOnce(area, cr => drawFlake(cr, size));
             this._flakeLayer.add_child(area);
+            const vy = d.vy * (0.75 + Math.random() * 0.5);
             const f = {
-                area, size, depth,
+                area, size, depth, op: area.opacity,
                 x: Math.random() * this._W,
                 y: Math.random() * this._H,
-                vy: d.vy * (0.75 + Math.random() * 0.5),
+                vy,                                  // its own terminal speed
+                vx: 0, cy: vy,                       // current velocity
+                nx: 0, ny: 0,                        // wandering flutter (noise)
                 phase: Math.random() * 6.28,
+                phase2: Math.random() * 6.28,
                 freq: 0.3 + Math.random() * 0.6,
+                freq2: 1.1 + Math.random() * 1.4,
                 sway: d.sway * (0.5 + Math.random()),
+                // light specks catch the air quickly and get pushed around more
+                tau: 0.25 + Math.random() * 0.5 + depth * 0.15,
+                drag: 0.75 + Math.random() * 0.5,
+                rest: 0, restMax: 0, on: null,
             };
             this._flakes.push(f);
         }
@@ -450,6 +454,219 @@ export class SnowScene {
     _respawn(f) {
         f.y = this._panelH - f.size - Math.random() * 40;
         f.x = Math.random() * (this._W + 200) - 100 - this._wind * 2;
+        f.vx = this._wind * 0.5;
+        f.cy = f.vy * this._speed;
+        f.rest = 0;
+        f.on = null;
+        f.area.opacity = f.op;
+    }
+
+    // The air is not one rigid sheet: gusts roll across the screen as waves,
+    // so neighbouring specks get pushed by different amounts at different times.
+    _windAt(x, y) {
+        const t = this._t, w = this._wind;
+        return w * (0.55 + 0.45 * Math.sin(x * 0.0032 - t * 0.85 + y * 0.0021))
+            + this._cfg.wind * 0.35 * Math.sin(y * 0.0055 + x * 0.0011 + t * 0.37);
+    }
+
+    // a lazy vertical eddy: when it is windy some specks hang, a few even lift
+    _liftAt(x, y) {
+        const gust = Math.min(1.2, Math.abs(this._wind) / this._cfg.wind);
+        return Math.sin(x * 0.0061 + y * 0.0034 - this._t * 0.6) * (0.12 + 0.3 * gust);
+    }
+
+    _stepFlake(f, dt, mass) {
+        if (f.rest > 0) {
+            // a speck that landed sits on the snow for a moment, then melts into it
+            f.rest -= dt;
+            const s = f.on;
+            const h = s ? s.heightAt(f.x) : -1;
+            if (f.rest <= 0 || h < 0 || !this._surfaces.includes(s)) {
+                this._respawn(f);
+            } else {
+                f.y = s.top - h - f.size * 0.3;
+                f.area.opacity = Math.round(f.op * Math.min(1, f.rest / f.restMax * 1.6));
+                f.area.set_position(f.x - f.size / 2, f.y - f.size / 2);
+                return;
+            }
+        }
+
+        const sp = this._speed, rt = Math.sqrt(dt);
+        // flutter: a slowly wandering random push, sideways and up/down
+        f.nx += -f.nx * 1.3 * dt + gauss() * 1.6 * f.sway * rt;
+        f.ny += -f.ny * 0.9 * dt + gauss() * 0.3 * f.vy * rt;
+        // swing like a falling leaf: two pendulums out of step
+        const swing = (Math.sin(this._t * f.freq + f.phase) +
+            0.45 * Math.sin(this._t * f.freq2 + f.phase2)) * f.sway;
+        const tx = (this._windAt(f.x, f.y) * (0.5 + f.depth * 0.35) * f.drag + swing + f.nx) * Math.sqrt(sp);
+        // a speck sliding sideways falls slower; eddies hold some up
+        const ty = Math.max(-0.25 * f.vy,
+            f.vy * sp * (1 - this._liftAt(f.x, f.y) * f.drag) + f.ny - Math.abs(swing) * 0.35);
+        const k = 1 - Math.exp(-dt / f.tau);
+        f.vx += (tx - f.vx) * k;
+        f.cy += (ty - f.cy) * k;
+
+        const prevY = f.y;
+        f.x += f.vx * dt;
+        f.y += f.cy * dt;
+        if (f.depth > 0) {
+            for (const s of this._surfaces) {
+                if (f.x < s.x0 || f.x >= s.x0 + s.width) continue;
+                const h = s.heightAt(f.x);
+                if (h < 0) continue;
+                const sy = s.top - h;
+                if (prevY <= sy && f.y >= sy) {
+                    s.deposit(f.x, mass * (f.depth === 2 ? 1.4 : 0.8));
+                    // the near, bigger specks break up a little when they hit
+                    if (f.depth === 2 && Math.random() < 0.4) this._puff(f.x, sy, 1 + (Math.random() < 0.4), f.vx);
+                    f.rest = f.restMax = 0.5 + Math.random() * 1.1;
+                    f.on = s;
+                    f.y = sy - f.size * 0.3;
+                    f.area.set_position(f.x - f.size / 2, f.y - f.size / 2);
+                    return;
+                }
+                break;
+            }
+        }
+        if (f.y > this._H + 20 || f.y < -40 || f.x < -150 || f.x > this._W + 150)
+            this._respawn(f);
+        f.area.set_position(f.x - f.size / 2, f.y - f.size / 2);
+    }
+
+    // ---------- grains: the tiniest bits of snow ----------
+
+    // skim = a surface the grain skitters along (wind-blown snow) instead of flying
+    _grain(x, y, vx, vy, life, size = 1, skim = null, op = 150) {
+        if (this._grains.length >= MAX_GRAINS) return;
+        let a = this._grainPool.pop();
+        if (!a) {
+            a = new St.Widget({ reactive: false,
+                style: 'background-color: rgba(255,255,255,0.95); border-radius: 2px;' });
+            this._flakeLayer.add_child(a);
+        }
+        a.set_size(size, size);
+        a.opacity = op;
+        a.show();
+        this._grains.push({ a, x, y, vx, vy, life, max: life, size, skim, op });
+    }
+
+    // a landing speck or lump bursts into a few bits that hop and settle
+    _puff(x, y, n, vx = 0) {
+        for (let i = 0; i < n; i++)
+            this._grain(x, y - 1, vx * 0.3 + (Math.random() - 0.5) * 50, -15 - Math.random() * 35,
+                0.35 + Math.random() * 0.4, Math.random() < 0.5 ? 1 : 1.5, null, 120);
+    }
+
+    _stepGrains(dt) {
+        for (let i = this._grains.length - 1; i >= 0; i--) {
+            const g = this._grains[i];
+            g.life -= dt;
+            if (g.skim) {
+                // blown along the top of the snow, hopping a little
+                g.vx += (this._windAt(g.x, g.y) * 2.2 - g.vx) * Math.min(1, dt * 3);
+                g.x += g.vx * dt;
+                const h = this._surfaces.includes(g.skim) ? g.skim.heightAt(g.x) : -1;
+                if (h < 0) {
+                    // ran off the edge: it falls
+                    g.skim = null;
+                    g.vy = 0;
+                    g.life = Math.max(g.life, 1.5);
+                } else {
+                    g.y = g.skim.top - h - g.size - Math.abs(Math.sin(g.life * 9)) * 1.5;
+                }
+            } else {
+                g.vy += 260 * dt;
+                g.vx += (this._windAt(g.x, g.y) * 0.6 - g.vx) * Math.min(1, dt * 1.5);
+                g.x += g.vx * dt;
+                g.y += g.vy * dt;
+                if (g.y > this._H - Math.max(0, this._ground.heightAt(g.x))) g.life = 0;
+            }
+            if (g.life <= 0 || g.x < -20 || g.x > this._W + 20) {
+                g.a.hide();
+                this._grainPool.push(g.a);
+                this._grains.splice(i, 1);
+                continue;
+            }
+            g.a.opacity = Math.round(g.op * Math.min(1, g.life / g.max * 2.5));
+            g.a.set_position(Math.round(g.x), Math.round(g.y));
+        }
+    }
+
+    // ---------- the snow moves once it is down ----------
+
+    // Wind drifts surface snow downwind: it creeps, banks up against walls and
+    // blows off open edges. A few grains visibly skitter along the top.
+    _drift(dt) {
+        const strength = Math.abs(this._wind) / this._cfg.wind;
+        if (strength < 0.35) return;
+        const dir = Math.sign(this._wind);
+        const k = Math.min(0.08, (strength - 0.35) * 0.05) * dt * 2;
+        for (const s of this._surfaces) {
+            const n = s.h.length;
+            for (const [a, e] of s.segments()) {
+                const open = dir > 0 ? e === n : a === 0;
+                // walk upwind -> downwind... backwards, so each bit moves one bin a step
+                for (let j = 0; j < e - a; j++) {
+                    const i = dir > 0 ? e - 1 - j : a + j;
+                    const m = Math.max(0, s.h[i] - 0.3) * k;
+                    if (m <= 0) continue;
+                    const to = i + dir;
+                    s.h[i] -= m;
+                    if (to >= a && to < e) s.h[to] = Math.min(s.maxH, s.h[to] + m);
+                    else if (!open) s.h[i] += m;        // banks up against the covering window
+                    // else: blown off the edge
+                }
+                // a grain or two skitters along a deep enough stretch
+                if (s.segMean([a, e]) > 1 && Math.random() < strength * 0.25 * ((e - a) / 100)) {
+                    const b = a + Math.floor(Math.random() * (e - a));
+                    this._grain(s.x0 + b * BIN, s.top - s.h[b], this._wind, 0,
+                        0.8 + Math.random() * 1.2, 1, s, 130);
+                }
+                if (open && s !== this._ground && s.h[dir > 0 ? e - 1 : a] > 0.8 && Math.random() < strength * 0.3) {
+                    const x = dir > 0 ? s.x0 + e * BIN - 1 : s.x0 + a * BIN + 1;
+                    this._grain(x, s.top - 2, this._wind * 0.8, -5, 1.5 + Math.random(), 1, null, 120);
+                }
+            }
+            s.dirty = true;
+        }
+    }
+
+    // Now and then a lump at a window's open edge gives way and drops; it breaks
+    // up where it lands and the snow behind it slumps into the gap.
+    _crumble() {
+        const cands = [];
+        for (const s of this._surfaces) {
+            if (s === this._ground || s.plow) continue;
+            const n = s.h.length;
+            for (const [a, e] of s.segments()) {
+                if (e - a < 8) continue;
+                if (a === 0 && s.h[1] > 1.2) cands.push({ s, b: 0, dir: -1 });
+                if (e === n && s.h[n - 2] > 1.2) cands.push({ s, b: n - 1, dir: 1 });
+                // or a bit somewhere along the face breaks off
+                if (s.segMean([a, e]) > 2) cands.push({ s, b: a + 3 + Math.floor(Math.random() * (e - a - 6)), dir: 0 });
+            }
+        }
+        if (!cands.length) return;
+        const { s, b, dir } = cands[Math.floor(Math.random() * cands.length)];
+        const w = 2 + Math.floor(Math.random() * 4);
+        let lost = 0;
+        for (let j = 0; j < w; j++) {
+            const i = dir >= 0 ? b - j : b + j;
+            if (i < 0 || i >= s.h.length || !s.vis[i]) continue;
+            const m = s.h[i] * (dir ? 0.85 - j * 0.12 : 0.5);
+            s.h[i] -= m;
+            lost += m;
+        }
+        s.dirty = true;
+        const x = s.x0 + b * BIN + BIN / 2;
+        const pieces = Math.min(5, 1 + Math.round(lost / 2.5));
+        for (let k = 0; k < pieces; k++) {
+            const vx = dir ? dir * (6 + Math.random() * 18) : (Math.random() - 0.5) * 20;
+            // a middle lump just tumbles off the front face
+            this._chunk(x + (Math.random() - 0.5) * w * BIN, s.top - Math.random() * 3,
+                vx, dir ? -5 - Math.random() * 15 : 10 + Math.random() * 20,
+                1.5 + Math.random() * 1.5, s);
+        }
     }
 
     // ---------- windows ----------
@@ -487,12 +704,16 @@ export class SnowScene {
                 this._windows.set(id, rec);
                 rec.surface.place(x, y, rect.width);
             } else if (rec.x !== x || rec.y !== y || rec.w !== rect.width) {
-                // window moved: the snow slides off it
-                this._shakeOff(rec.surface);
-                if (rec.surface.plow) this._endPlow();
+                // window moved: the snow lags behind and spills off the trailing side
+                if (rec.surface.plow) this._dropPlow();
+                const dx = x - rec.x, dy = y - rec.y;
+                const el = Math.max(0.03, this._t - (rec.seen ?? this._t - 0.3));
                 rec.x = x; rec.y = y; rec.w = rect.width;
                 rec.surface.place(x, y, rect.width);
+                this._jolt(rec.surface, dx, dy, el);
+                this._moving = 0.6;
             }
+            rec.seen = this._t;
             // a bin is hidden if a higher window covers the edge or the snow above it
             const s = rec.surface;
             const above = wins.slice(idx + 1).map(o => o.rect);
@@ -510,15 +731,15 @@ export class SnowScene {
             }
             if (changed) {
                 s.dirty = true;
-                // the plow's stretch changed shape under it: it goes home
-                if (s.plow) this._endPlow();
+                // the plow's stretch changed shape under it: it falls off
+                if (s.plow) this._dropPlow();
             }
             s.stack = idx;
         });
 
         for (const [id, rec] of this._windows) {
             if (seen.has(id)) continue;
-            if (rec.surface.plow) this._endPlow();
+            if (rec.surface.plow) this._dropPlow();
             this._windows.delete(id);
             if (!alive.has(id) && !this._hidden) {
                 // closed or minimized: the house is gone, its snowy roof drops
@@ -536,7 +757,7 @@ export class SnowScene {
 
     // ---------- chunks (snow falling off things, plow spray) ----------
 
-    _chunk(x, y, vx, vy, size) {
+    _chunk(x, y, vx, vy, size, from = null) {
         if (this._chunks.length >= MAX_CHUNKS) return;
         const a = new St.Widget({
             reactive: false, width: size, height: size,
@@ -544,7 +765,7 @@ export class SnowScene {
             style: `background-color: rgba(255,255,255,0.9); border-radius: ${size}px;`,
         });
         this._flakeLayer.add_child(a);
-        this._chunks.push({ a, x, y, vx, vy, size });
+        this._chunks.push({ a, x, y, vx, vy, size, from });
     }
 
     _shakeOff(s) {
@@ -554,9 +775,60 @@ export class SnowScene {
             const m = s.h[i];
             total += m;
             if (m > 1.5 && Math.random() < 0.35)
-                this._chunk(s.x0 + i * BIN, s.top - m / 2, (Math.random() - 0.5) * 40, -10 - Math.random() * 40, 2 + Math.min(2, m / 3));
+                this._chunk(s.x0 + i * BIN, s.top - m / 2, (Math.random() - 0.5) * 40, -10 - Math.random() * 40, 2 + Math.min(2, m / 3), s);
         }
         s.clear();
+    }
+
+    // A window was moved by (dx, dy) over el seconds. The snow has inertia:
+    // it slides back against the motion and spills off the trailing edge, more
+    // the faster the move; a sharp drop lifts it and it lands back down.
+    _jolt(s, dx, dy, el) {
+        const vx = dx / el, vy = dy / el;
+        const n = s.h.length;
+        const slip = Math.min(1, Math.max(0, (Math.abs(vx) - 60) / 900));
+        const k = Math.min(n, Math.round(Math.abs(dx) * slip / BIN));
+        if (k > 0) {
+            const back = -Math.sign(dx);        // snow moves this way relative to the window
+            const h = Array.from(s.h);
+            for (let i = 0; i < n; i++) {
+                const j = i - back * k;           // where bin i's snow came from
+                s.h[i] = j >= 0 && j < n ? h[j] : 0;
+            }
+            // what slid past the trailing edge falls, still moving a bit with the window
+            for (let j = 0; j < k; j++) {
+                const src = back < 0 ? j : n - 1 - j;
+                if (h[src] < 0.4 || !s.vis[src]) continue;
+                const x = back < 0 ? s.x0 - (k - j) * BIN * 0.5 : s.x0 + s.width + (k - j) * BIN * 0.5;
+                const big = h[src] > 2.5 && Math.random() < 0.5;
+                if (big) this._chunk(x, s.top - h[src] / 2, vx * (1 - slip) * 0.4 + back * Math.random() * 30,
+                    -10 - Math.random() * 30, 1.5 + Math.min(2, h[src] / 3), s);
+                else this._grain(x, s.top - h[src] / 2, vx * (1 - slip) * 0.4 + back * Math.random() * 40,
+                    -Math.random() * 30, 1.5 + Math.random(), 1.5, null, 150);
+            }
+            for (let i = 0; i < n; i++) if (!s.vis[i]) s.h[i] = 0;
+        }
+        // yanked down faster than things fall: the top layer lifts off and drops back
+        if (vy > 250) {
+            const lift = Math.min(0.7, (vy - 250) / 1200);
+            for (let i = 0; i < n; i += 2) {
+                if (!s.vis[i] || s.h[i] < 0.8 || Math.random() > lift) continue;
+                const m = s.h[i] * lift * 0.5;
+                s.h[i] -= m;
+                this._chunk(s.x0 + i * BIN, s.top - s.h[i] - 3 - Math.random() * vy * 0.02,
+                    (Math.random() - 0.5) * 30, -Math.random() * 20, 1.5 + Math.min(1.5, m), null);
+            }
+        }
+        // any brisk move shakes loose a few bits from the surface too
+        const speed = Math.hypot(vx, vy);
+        if (speed > 300) {
+            const p = Math.min(0.25, (speed - 300) / 4000);
+            for (let i = 0; i < n; i += 3)
+                if (s.vis[i] && s.h[i] > 1 && Math.random() < p)
+                    this._grain(s.x0 + i * BIN, s.top - s.h[i], vx * 0.2 + (Math.random() - 0.5) * 40,
+                        -20 - Math.random() * 40, 0.8 + Math.random() * 0.6, 1, null, 130);
+        }
+        s.dirty = true;
     }
 
     // ---------- plow ----------
@@ -588,26 +860,25 @@ export class SnowScene {
         const pos = (edge, open) => {
             if (ground) return edge === 'L' ? A - 90 : B + 90;
             if (!open) return edge === 'L' ? A - hide : B + hide;
-            return edge === 'L' ? A + 26 : B - 26;
+            return edge === 'L' ? A + 22 * scale : B - 22 * scale;
         };
+        const startOpen = dir > 0 ? openL : openR;
         const start = dir > 0 ? pos('L', openL) : pos('R', openR);
-        const exitOpen = ground || (dir > 0 ? openR : openL);
-        // push until the blade's heap sits right at the far edge, then dig it out
-        const reach = 58 * scale;                           // blade + heap in front of x
-        const stop = dir > 0 ? B - reach : A + reach;
-        // with an open (or screen) edge ahead it drives on out; otherwise it backs out
-        const exit = exitOpen ? (dir > 0 ? pos('R', openR) : pos('L', openL)) : start;
+        const farOpen = dir > 0 ? openR : openL;
+        // push until the scoop's lip reaches the far edge
+        const edge = dir > 0 ? B : A;
+        const stop = edge - dir * 44 * scale;
         this._plow = {
-            surface, dir, scale, seg, ground,
-            x: start, start, stop, exit, exitOpen,
-            phase: 'push', pt: 0, scoops: 0, scoop: 0,
-            speed: ground ? 90 : 70,
-            mound: 0, load: 0, lift: 0, tip: 0,
-            alpha: 1,
-            fadeStart: !ground && (dir > 0 ? openL : openR),
-            fadeExit: !ground && exitOpen,
+            surface, dir, scale, seg, ground, edge, farOpen,
+            x: start, start, stop,
+            // a fully open window: the truck is dropped in from above and lands
+            y: ground || !startOpen ? surface.top : this._panelH - 20,
+            vy: 0, ang: 0, on: surface,
+            phase: ground || !startOpen ? 'push' : 'drop',
+            pt: 0, speed: ground ? 90 : 70, mound: 0,
             clip: ground || (openL && openR) ? null : [A, B],
         };
+        this._makeTruck(this._plow);
         surface.plow = this._plow;
         if (ground) {
             this._sinceGroundPlow = 0;
@@ -618,13 +889,77 @@ export class SnowScene {
         }
     }
 
+    _makeTruck(p) {
+        const sc = p.scale;
+        p.ax = Math.ceil(100 * sc) + 4;
+        p.ay = Math.ceil(50 * sc) + 4;
+        const h = p.ay + Math.ceil(10 * sc) + 4;
+        p.actor = new St.DrawingArea({ reactive: false, width: 2 * p.ax, height: h });
+        p.actor.set_pivot_point(0.5, p.ay / h);
+        paintOnce(p.actor, cr => drawPlow(cr, p.ax, p.ay, p.dir, sc, this._t, p.mound));
+        this._layer.insert_child_above(p.actor, this._surfaceLayer);
+        this._placeTruck(p);
+    }
+
+    _placeTruck(p) {
+        const a = p.actor;
+        a.set_position(Math.round(p.x - p.ax), Math.round(p.y - p.ay));
+        a.rotation_angle_z = p.ang;
+        // driving in from / out under a covering window: hide the covered part
+        if (p.clip && p.on === p.surface) {
+            const l = p.clip[0] - (p.x - p.ax);
+            a.set_clip(l, -200, p.clip[1] - p.clip[0], a.height + 400);
+        } else if (a.has_clip) {
+            a.remove_clip();
+        }
+        a.queue_repaint();
+    }
+
+    // the truck is gone off-screen (or tucked under a window): put it away
     _endPlow() {
         const p = this._plow;
         if (!p) return;
-        p.surface.plow = null;
-        p.surface.dirty = true;
+        if (p.surface.plow === p) { p.surface.plow = null; p.surface.dirty = true; }
+        p.actor?.destroy();
         this._plow = null;
         this._quiet = Math.max(this._quiet, 15 + Math.random() * 30);
+    }
+
+    // its window moved or went away under it: the truck does not vanish, it drops
+    _dropPlow() {
+        const p = this._plow;
+        if (!p || p.ground || p.phase === 'fall' || p.phase === 'drive') return;
+        if (p.surface.plow === p) p.surface.plow = null;
+        // whatever is in the scoop tumbles out
+        this._spillMound(p, 0.3);
+        p.clip = null;
+        p.phase = 'fall';
+        p.vy = 0;
+        p.from = p.surface;
+        p.on = null;
+    }
+
+    _spillMound(p, kick) {
+        const blade = p.x + p.dir * 40 * p.scale;
+        const n = Math.min(16, 2 + Math.round(p.mound / 5));
+        for (let k = 0; k < n; k++)
+            this._chunk(blade + p.dir * Math.random() * 10, p.y - 3 - Math.random() * 10 * p.scale,
+                p.dir * (25 + Math.random() * 60) * kick * 2, -20 - Math.random() * 90 * kick,
+                2 + Math.random() * 1.8, p.ground ? null : p.surface);
+        p.mound = 0;
+    }
+
+    // surface right under x, at or below y (higher windows first), or the ground
+    _landingUnder(x, prevY, y, skip) {
+        for (const s of this._surfaces) {
+            if (s === skip && s !== this._ground) continue;
+            const h = s.heightAt(x);
+            if (h < 0) continue;
+            const sy = s.top - h;
+            if (prevY <= sy && y >= sy) return [s, sy];
+        }
+        const gy = this._H - Math.max(0, this._ground.heightAt(x));
+        return y >= gy ? [this._ground, gy] : null;
     }
 
     // clear what the blade sweeps between two x positions into the heap
@@ -645,74 +980,95 @@ export class SnowScene {
         const p = this._plow;
         if (!p) return;
         const s = p.surface;
-        const ease = v => v * v * (3 - 2 * v);
         p.pt += dt;
+        const surfY = sf => sf.top - Math.min(3, Math.max(0, sf.heightAt(p.x)) * 0.4);
 
-        if (p.phase === 'push') {
+        if (p.phase === 'drop') {
+            // lowered in from above: falls onto the window, bounces once, settles
+            const prev = p.y;
+            p.vy += 900 * dt;
+            p.y += p.vy * dt;
+            if (prev <= s.top && p.y >= s.top) {
+                p.y = s.top;
+                if (p.vy > 160) {
+                    p.vy = -p.vy * 0.22;
+                    this._puff(p.x - 20 * p.scale, s.top, 3);
+                    this._puff(p.x + 20 * p.scale, s.top, 3);
+                } else {
+                    p.vy = 0;
+                    p.phase = 'push';
+                }
+            }
+        } else if (p.phase === 'push') {
             const prevBlade = p.x + p.dir * 36 * p.scale;
             p.x += p.dir * p.speed * dt;
-            if (p.dir > 0 ? p.x >= p.stop : p.x <= p.stop) p.x = p.stop;
+            const atStop = !p.ground && (p.dir > 0 ? p.x >= p.stop : p.x <= p.stop);
+            if (atStop) p.x = p.stop;
             const blade = p.x + p.dir * 36 * p.scale;
-            // at the end, the blade also takes what lies under the heap up to the edge
-            this._sweep(p, prevBlade, p.x === p.stop ? blade + p.dir * 24 * p.scale : blade);
-            if (p.mound > 10 && Math.random() < dt * 4) {
-                this._chunk(blade + p.dir * 8, s.top - 8 * p.scale - Math.random() * 8,
-                    p.dir * (30 + Math.random() * 40), -50 - Math.random() * 60, 2 + Math.random() * 1.5);
+            this._sweep(p, prevBlade, atStop ? p.edge : blade);
+            p.y = surfY(s);
+            // the odd lump rolls off the top of the heap
+            if (p.mound > 10 && Math.random() < dt * 3) {
+                this._chunk(blade + p.dir * 10, p.y - 10 * p.scale - Math.random() * 6,
+                    p.dir * (20 + Math.random() * 30), -30 - Math.random() * 40, 2 + Math.random() * 1.5, s);
             }
-            if (p.x === p.stop) {
-                p.phase = p.mound > 1 ? 'dig' : 'leave';
-                p.scoops = p.mound < 25 ? 1 : p.mound < 90 ? 2 : 3;
-                p.perScoop = p.mound / p.scoops;
-                p.scoop = 0;
+            if (p.ground && (p.dir > 0 ? p.x > this._W + 90 : p.x < -90)) { this._endPlow(); return; }
+            if (atStop) {
+                p.phase = p.farOpen ? 'kick' : 'under';
                 p.pt = 0;
             }
-        } else if (p.phase === 'dig') {
-            // one bucket: scoop (0-.35s) raise (-1.1) tip & dump (-1.5) lower (-2.0)
+        } else if (p.phase === 'kick') {
+            // a quick shove: the truck lurches forward and flings the heap over the edge
             const t = p.pt;
-            if (t < 0.35) {
-                const take = Math.min(p.mound, p.perScoop * dt / 0.35);
-                p.mound -= take; p.load += take;
-                p.lift = 0; p.tip = 0;
-            } else if (t < 1.1) {
-                p.lift = ease((t - 0.35) / 0.75);
-            } else if (t < 1.5) {
-                p.lift = 1;
-                p.tip = ease((t - 1.1) / 0.4);
-                if (p.load > 0 && p.tip > 0.4) this._dump(p);
-            } else if (t < 2.0) {
-                p.tip = 1 - ease((t - 1.5) / 0.5);
-                p.lift = 1 - ease((t - 1.5) / 0.5);
+            const lurch = t < 0.18 ? t / 0.18 : Math.max(0, 1 - (t - 0.18) / 0.35);
+            p.x = p.stop + p.dir * 6 * p.scale * lurch;
+            if (t >= 0.18 && p.mound > 0) this._spillMound(p, 1);
+            if (t > 0.7) { p.phase = 'drive'; p.on = s; p.clip = null; }
+        } else if (p.phase === 'under') {
+            // the far edge is under another window: the heap is shoved in underneath,
+            // then the truck backs out the way it came
+            p.mound = Math.max(0, p.mound - 60 * dt);
+            if (p.pt > 0.6) p.phase = 'back';
+        } else if (p.phase === 'back') {
+            p.x -= p.dir * p.speed * 1.2 * dt;
+            p.y = surfY(s);
+            if (p.dir > 0 ? p.x <= p.start : p.x >= p.start) { this._endPlow(); return; }
+        } else if (p.phase === 'drive') {
+            // rolling along whatever it is on; past the end it tips off and falls
+            const on = p.on;
+            p.x += p.dir * p.speed * dt;
+            p.ang += (0 - p.ang) * Math.min(1, dt * 8);
+            const front = p.x - p.dir * 10 * p.scale;   // tips once its middle is over the edge
+            if (on !== this._ground && (front < on.x0 || front >= on.x0 + on.width ||
+                !this._surfaces.includes(on))) {
+                p.phase = 'fall';
+                p.from = on;
+                p.on = null;
+                p.vy = 0;
             } else {
-                p.lift = 0; p.tip = 0; p.pt = 0;
-                if (++p.scoop >= p.scoops) { p.mound = 0; p.phase = 'leave'; }
+                p.y = surfY(on);
             }
-        } else {
-            // drive on out of the open edge, or reverse back the way it came
-            const d = p.exit > p.x ? 1 : -1;
-            p.x += d * p.speed * (p.exitOpen ? 1 : 1.3) * dt;
-            if (d > 0 ? p.x >= p.exit : p.x <= p.exit) { this._endPlow(); return; }
+        } else if (p.phase === 'fall') {
+            const prev = p.y;
+            p.vy += 900 * dt;
+            p.x += p.dir * p.speed * 0.6 * dt;
+            p.y += p.vy * dt;
+            p.ang += (p.dir * 28 - p.ang) * Math.min(1, dt * 5);   // nose down
+            const hit = this._landingUnder(p.x, prev, p.y, p.from);
+            if (hit) {
+                const [ls, ly] = hit;
+                p.y = ly;
+                p.on = ls;
+                p.phase = 'drive';
+                p.speed = 110;
+                p.vy = 0;
+                this._puff(p.x, ly, 4, p.dir * 40);
+                this._puff(p.x - p.dir * 25 * p.scale, ly, 3);
+            } else if (p.y > this._H + 120) { this._endPlow(); return; }
         }
-
-        // on an open window edge it fades in/out; under a covering window it is clipped
-        const fs = p.fadeStart ? Math.abs(p.x - p.start) / 40 : 1;
-        const fe = p.phase === 'leave' && (p.exitOpen ? p.fadeExit : p.fadeStart)
-            ? Math.abs(p.exit - p.x) / 40 : 1;
-        p.alpha = Math.max(0, Math.min(1, p.phase === 'push' ? fs : 1, fe));
-        s.dirty = true;
-    }
-
-    // the raised bucket tips its load out past the edge
-    _dump(p) {
-        const s = p.surface;
-        const lipX = p.x + p.dir * 44 * p.scale;
-        const lipY = s.top - (22 + 16 * p.lift) * p.scale;
-        const n = Math.min(14, 3 + Math.round(p.load / 6));
-        const far = p.ground ? 1.8 : 1;      // the ground heap is flung off-screen
-        for (let k = 0; k < n; k++)
-            this._chunk(lipX + p.dir * Math.random() * 6, lipY - Math.random() * 4,
-                p.dir * (60 + Math.random() * 70) * far, -70 - Math.random() * 90,
-                2 + Math.random() * 1.5);
-        p.load = 0;
+        // gone off the side of the screen: done
+        if (p.x < -140 || p.x > this._W + 140) { this._endPlow(); return; }
+        this._placeTruck(p);
     }
 
     // ---------- panel decoration ----------
@@ -783,7 +1139,9 @@ export class SnowScene {
 
         this._refreshIn -= dt;
         if (this._refreshIn <= 0) {
-            this._refreshIn = 0.3;
+            // look often while a window is being dragged, so the snow reacts in time
+            this._moving = Math.max(0, (this._moving ?? 0) - 0.3);
+            this._refreshIn = this._moving > 0 ? 0.06 : 0.3;
             this._refreshWindows();
         }
 
@@ -796,42 +1154,52 @@ export class SnowScene {
         this._wind += (this._windTarget - this._wind) * Math.min(1, dt * 0.6);
 
         const mass = this._cfg.mass * this._fast;
-        for (const f of this._flakes) {
-            const prevY = f.y;
-            f.y += f.vy * this._speed * dt;
-            f.x += (this._wind * (0.5 + f.depth * 0.35) + Math.sin(this._t * f.freq + f.phase) * f.sway) * Math.sqrt(this._speed) * dt;
-            if (f.depth > 0) {
-                for (const s of this._surfaces) {
-                    if (f.x < s.x0 || f.x >= s.x0 + s.width) continue;
-                    const h = s.heightAt(f.x);
-                    if (h < 0) continue;
-                    const sy = s.top - h;
-                    if (prevY <= sy && f.y >= sy) {
-                        s.deposit(f.x, mass * (f.depth === 2 ? 1.4 : 0.8));
-                        this._respawn(f);
-                    }
-                    break;
-                }
-            }
-            if (f.y > this._H + 20 || f.x < -150 || f.x > this._W + 150)
-                this._respawn(f);
-            f.area.set_position(f.x - f.size / 2, f.y - f.size / 2);
-        }
+        for (const f of this._flakes) this._stepFlake(f, dt, mass);
 
-        // chunks: simple ballistic clumps that land on the ground pile
+        // chunks: clumps that fall, land on whatever is below and break apart there
         for (let i = this._chunks.length - 1; i >= 0; i--) {
             const c = this._chunks[i];
+            const prevY = c.y;
             c.vy += 700 * dt;
             c.x += c.vx * dt;
             c.y += c.vy * dt;
+            let hit = null, hy = 0;
+            if (c.vy > 0) {
+                for (const s of this._surfaces) {
+                    if (s === this._ground || s === c.from) continue;
+                    if (c.x < s.x0 || c.x >= s.x0 + s.width) continue;
+                    const h = s.heightAt(c.x);
+                    if (h < 0) continue;
+                    const sy = s.top - h;
+                    if (prevY <= sy && c.y >= sy) { hit = s; hy = sy; }
+                    break;
+                }
+            }
             const g = this._ground.heightAt(c.x);
-            if (c.y >= this._H - Math.max(0, g) || c.x < -50 || c.x > this._W + 50) {
-                if (g >= 0) this._ground.deposit(c.x, c.size * 0.5);
+            if (!hit && c.y >= this._H - Math.max(0, g)) { hit = g >= 0 ? this._ground : null; hy = this._H - Math.max(0, g); }
+            if (hit || c.y >= this._H || c.x < -50 || c.x > this._W + 50) {
+                if (hit) {
+                    hit.deposit(c.x, c.size * 0.5);
+                    this._puff(c.x, hy, 2 + Math.floor(Math.random() * 2), c.vx);
+                }
                 c.a.destroy();
                 this._chunks.splice(i, 1);
                 continue;
             }
             c.a.set_position(c.x - c.size / 2, c.y - c.size / 2);
+        }
+        this._stepGrains(dt);
+
+        // wind reworks the snow that is down; edges give way now and then
+        this._driftIn -= dt;
+        if (this._driftIn <= 0) {
+            this._driftIn = 0.5;
+            this._drift(0.5);
+        }
+        this._breakIn -= dt * this._fast;
+        if (this._breakIn <= 0) {
+            this._breakIn = 6 + Math.random() * 16;
+            this._crumble();
         }
 
         // the plow comes out when the snow gets deep
@@ -916,6 +1284,8 @@ export class SnowScene {
         this._sleigh.destroy();
         this._layer.destroy();
         this._chunks = [];
+        this._grains = [];
+        this._grainPool = [];
         this._flakes = [];
     }
 }

@@ -248,12 +248,30 @@ export function drawPlow(cr, x, baseY, dir, s, t, mound, lift = 0, tip = 0, load
         heap(0, mh);
         cr.restore();
     }
-    cr.setSourceRGBA(0.98, 0.78, 0.1, 1);
-    cr.moveTo(30, -22);
-    cr.curveTo(38, -18, 39, -6, 36, 1);
-    cr.lineTo(32, 1);
-    cr.curveTo(34, -6, 33, -15, 27, -19);
+    // a curved C-shaped scoop, open towards the snow (like a loader's bucket)
+    const cup = new Cairo.LinearGradient(28, 0, 44, 0);
+    cup.addColorStopRGBA(0, 0.86, 0.62, 0.05, 1);
+    cup.addColorStopRGBA(1, 1.0, 0.84, 0.18, 1);
+    // shadowed inside of the cup
+    cr.setSourceRGBA(0.55, 0.4, 0.05, 0.55);
+    cr.moveTo(43, -24);
+    cr.curveTo(34, -23, 31, -12, 33, -5);
+    cr.curveTo(34, -2, 37, -1, 43, -1);
     cr.closePath();
+    cr.fill();
+    cr.setSource(cup);
+    cr.moveTo(44, -27);                       // top lip, curled forward
+    cr.curveTo(31, -29, 25, -15, 28.5, -5);   // back of the C
+    cr.curveTo(30, -0.5, 35, 1.2, 45, 1);     // bottom cutting edge
+    cr.lineTo(45, -1.6);
+    cr.curveTo(37, -1.8, 33.6, -3, 32.6, -6);
+    cr.curveTo(30.5, -14, 34.5, -23.5, 44, -24);
+    cr.closePath();
+    cr.fill();
+    // steel edges on the lip and the cutting edge
+    cr.setSourceRGBA(0.35, 0.36, 0.4, 1);
+    cr.rectangle(42, -27.5, 3, 3.2);
+    cr.rectangle(42, -1.8, 4.5, 2.8);
     cr.fill();
     cr.restore();
     cr.setSourceRGBA(0.2, 0.2, 0.2, 1);
