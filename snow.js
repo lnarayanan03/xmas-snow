@@ -521,7 +521,7 @@ export class SnowScene {
             seg = segs[0];
         }
         if (!seg) return;
-        const scale = ground ? 0.8 : 0.55;
+        const scale = ground ? 1.05 : 0.55;
         const A = surface.x0 + seg[0] * BIN, B = surface.x0 + seg[1] * BIN;
         // which ends are open (the window's real edge) vs. tucked under another window
         const openL = seg[0] === 0, openR = seg[1] === n;
@@ -535,7 +535,7 @@ export class SnowScene {
         }
         const hide = 64 * scale;                            // fully behind a covered edge
         const pos = (edge, open) => {
-            if (ground) return edge === 'L' ? A - 70 : B + 70;
+            if (ground) return edge === 'L' ? A - 90 : B + 90;
             if (!open) return edge === 'L' ? A - hide : B + hide;
             return edge === 'L' ? A + 26 : B - 26;
         };
@@ -779,7 +779,7 @@ export class SnowScene {
         this._sinceGroundPlow += dt * this._fast;
         this._sinceWinPlow += dt * this._fast;
         if (!this._plow) {
-            if (this._sinceGroundPlow > 60 && this._ground.mean > 2.5)
+            if (this._sinceGroundPlow > 90 && this._ground.mean > 6)
                 this.sendPlow(this._ground);
             else if (this._sinceWinPlow > 45) {
                 // the deepest exposed stretch of any window
