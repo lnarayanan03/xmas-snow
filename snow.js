@@ -199,6 +199,11 @@ export class SnowScene {
         this._decoIn = 0;
         this._sinceGroundPlow = 0;
         this._sinceWinPlow = 0;
+        // each visit is timed at random, and the truck and the sleigh never turn up
+        // together: after either one leaves, nothing new starts for a quiet spell
+        this._groundWait = 70 + Math.random() * 110;
+        this._winWait = 30 + Math.random() * 60;
+        this._quiet = 0;
         this._windows = new Map();   // window id -> { surface, rect }
         this._chunks = [];
         this._gifts = [];
@@ -284,14 +289,16 @@ export class SnowScene {
     _endFlight() {
         this._flight = null;
         this._sleigh.visible = false;
-        this._nextFlight = 100 + Math.random() * 120;
+        this._nextFlight = 70 + Math.random() * 280;      // anywhere from ~1 to ~6 min
+        this._quiet = Math.max(this._quiet, 15 + Math.random() * 30);
     }
 
     _stepFlight(dt) {
         if (!this._flight) {
             this._nextFlight -= dt;
             if (this._nextFlight <= 0) {
-                if (this._settings.get_boolean('reindeer')) this.sendReindeer();
+                if (this._plow || this._quiet > 0) this._nextFlight = 10 + Math.random() * 30;
+                else if (this._settings.get_boolean('reindeer')) this.sendReindeer();
                 else this._nextFlight = 30;
             }
             return;
@@ -558,7 +565,13 @@ export class SnowScene {
             clip: ground || (openL && openR) ? null : [A, B],
         };
         surface.plow = this._plow;
-        if (ground) this._sinceGroundPlow = 0; else this._sinceWinPlow = 0;
+        if (ground) {
+            this._sinceGroundPlow = 0;
+            this._groundWait = 70 + Math.random() * 110;
+        } else {
+            this._sinceWinPlow = 0;
+            this._winWait = 30 + Math.random() * 60;
+        }
     }
 
     _endPlow() {
@@ -567,6 +580,7 @@ export class SnowScene {
         p.surface.plow = null;
         p.surface.dirty = true;
         this._plow = null;
+        this._quiet = Math.max(this._quiet, 15 + Math.random() * 30);
     }
 
     // clear what the blade sweeps between two x positions into the heap
@@ -778,10 +792,11 @@ export class SnowScene {
         // the plow comes out when the snow gets deep
         this._sinceGroundPlow += dt * this._fast;
         this._sinceWinPlow += dt * this._fast;
-        if (!this._plow) {
-            if (this._sinceGroundPlow > 90 && this._ground.mean > 6)
+        this._quiet = Math.max(0, this._quiet - dt);
+        if (!this._plow && !this._flight && this._quiet <= 0) {
+            if (this._sinceGroundPlow > this._groundWait && this._ground.mean > 6)
                 this.sendPlow(this._ground);
-            else if (this._sinceWinPlow > 45) {
+            else if (this._sinceWinPlow > this._winWait) {
                 // the deepest exposed stretch of any window
                 let best = null;
                 for (const s of this._surfaces) {
@@ -793,7 +808,7 @@ export class SnowScene {
                     }
                 }
                 if (best) this.sendPlow(best.s, best.g);
-                else this._sinceWinPlow = 35;
+                else this._sinceWinPlow = this._winWait - 10;
             }
         }
         this._stepPlow(dt);
