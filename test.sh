@@ -18,7 +18,7 @@ dbus-run-session -- bash -c "
   pid=\$!
   sleep 3
   WAYLAND_DISPLAY=wayland-0 GDK_BACKEND=wayland python3 $HERE/tests/windows.py >$OUT/win.log 2>&1 &
-  for i in \$(seq 110); do [ -f $OUT/done ] && break; sleep 0.5; done
+  for i in \$(seq 140); do [ -f $OUT/done ] && break; sleep 0.5; done
   kill \$pid; wait \$pid 2>/dev/null" 2>/dev/null
 rm -rf $SB 2>/dev/null
 ls $OUT; grep -iE 'xmas-snow|JS ERROR' $OUT/shell.log | head -20

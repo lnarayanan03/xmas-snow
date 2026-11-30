@@ -124,9 +124,10 @@ export default class XmasSnowExtension extends Extension {
 
     // Headless self-test: screenshots at a few moments, then a 'done' file.
     _runTest(dir) {
-        const shots = [[10, 'snow'], [11.8, 'push'], [12.6, 'scoop'], [13.0, 'raise'], [13.25, 'throw'], [13.7, 'kick'], [14.6, 'land'],
-            [15.0, 'drive'], [16.0, 'drop1'], [16.5, 'drop2'], [18.5, 'push2'], [20.5, 'beforeMove'],
-            [21.25, 'jolt1'], [21.6, 'jolt2'], [22.4, 'jolt3'], [24, 'after']];
+        const shots = [[10, 'snow']];
+        for (let k = 0; k < 30; k++) shots.push([11.5 + k * 0.7, `win${String(k).padStart(2, '0')}`]);
+        shots.push([34, 'term1'], [36, 'term2'], [39, 'term3'], [42.5, 'beforeMove'],
+            [43.25, 'jolt1'], [43.6, 'jolt2'], [44.4, 'jolt3'], [46, 'after']);
         let placed = false;
         const t0 = GLib.get_monotonic_time();
         const shooter = new Shell.Screenshot();
@@ -134,6 +135,11 @@ export default class XmasSnowExtension extends Extension {
         const win = title => global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === title);
         this._testId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             const t = (GLib.get_monotonic_time() - t0) / 1e6;
+            if (placed === true && t > 5) {
+                placed = 2;   // windows map late sometimes: place them again
+                win('Editor').move_frame(true, 300, 300);
+                win('Terminal').move_frame(true, 750, 200);
+            }
             if (!placed && t > 1.5 && win('Editor') && win('Terminal')) {
                 // Terminal covers the right part of the Editor's top edge
                 placed = true;
@@ -147,10 +153,8 @@ export default class XmasSnowExtension extends Extension {
                 const part = sc._surfaces.find(x => x !== sc._ground &&
                     x.segments().some(g => g[0] === 0 && g[1] < x.h.length));
                 if (part) sc.sendPlow(part, part.segments().find(g => g[0] === 0));
-                const p = sc._plow;
-                if (p) p.x = p.stop - p.dir * 50;
             }
-            if (step === 1 && t > 15.8 && sc) {
+            if (step === 1 && t > 33 && sc) {
                 step = 2;
                 sc._endPlow();
                 // fully open Terminal: the truck is dropped in from above
@@ -158,7 +162,7 @@ export default class XmasSnowExtension extends Extension {
                     x.segments()[0][0] === 0 && x.segments()[0][1] === x.h.length);
                 if (term) sc.sendPlow(term, term.segments()[0]);
             }
-            if (step === 2 && t > 20.6 && sc) {
+            if (step === 2 && t > 42.6 && sc) {
                 step = 3;
                 sc._endPlow();
                 // a quick drag to the right: snow should spill off the Terminal's left edge

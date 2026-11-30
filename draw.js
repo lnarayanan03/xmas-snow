@@ -253,7 +253,7 @@ export function drawPlow(cr, x, baseY, dir, s, t, mound, lift = 0, tip = 0, load
     cr.fill();
     if (load > 0.5) {
         // snow carried in the cup's hollow, heaped up over its mouth
-        const r = Math.min(10, 5 + Math.sqrt(load) * 0.8);
+        const r = Math.min(12, 4.5 + Math.sqrt(load) * 1.1);
         const g = new Cairo.RadialGradient(38, -12, 1, 39, -10, r + 3);
         g.addColorStopRGBA(0, 1, 1, 1, 1);
         g.addColorStopRGBA(1, 0.82, 0.88, 0.97, 1);

@@ -757,15 +757,16 @@ export class SnowScene {
 
     // ---------- chunks (snow falling off things, plow spray) ----------
 
-    _chunk(x, y, vx, vy, size, from = null) {
-        if (this._chunks.length >= MAX_CHUNKS) return;
+    _chunk(x, y, vx, vy, size, from = null, mass = null) {
+        if (this._chunks.length >= MAX_CHUNKS) return false;
         const a = new St.Widget({
             reactive: false, width: size, height: size,
-            opacity: 170,
+            opacity: mass !== null ? 235 : 170,
             style: `background-color: rgba(255,255,255,0.9); border-radius: ${size}px;`,
         });
         this._flakeLayer.add_child(a);
-        this._chunks.push({ a, x, y, vx, vy, size, from });
+        this._chunks.push({ a, x, y, vx, vy, size, from, mass });
+        return true;
     }
 
     _shakeOff(s) {
@@ -876,8 +877,22 @@ export class SnowScene {
             vy: 0, ang: 0, on: surface,
             phase: ground || !startOpen ? 'push' : 'drop',
             pt: 0, speed: ground ? 90 : 70, mound: 0, load: 0, lift: 0, tip: 0,
-            clip: ground || (openL && openR) ? null : [A, B],
+            // hide only the part tucked under a covering window, never the open edge
+            clip: ground || (openL && openR) ? null : [openL ? -1e5 : A, openR ? 1e5 : B],
         };
+        const p = this._plow;
+        if (!ground && farOpen) {
+            // a loader's job: scoop the stretch in a few bucket loads, each one
+            // carried to the open edge and poured over it, then drive off
+            let total = 0;
+            for (let i = seg[0]; i < seg[1]; i++) total += Math.max(0, surface.h[i] - 0.5);
+            const len = Math.abs(stop - start);
+            const k = total < 30 ? 1 : Math.max(1, Math.min(3, Math.round(len / 200)));
+            p.marks = [];
+            for (let i = 1; i <= k; i++) p.marks.push(start + (stop - start) * i / k);
+            p.loadNo = 0;
+            p.loader = true;
+        }
         this._makeTruck(this._plow);
         surface.plow = this._plow;
         if (ground) {
@@ -907,8 +922,9 @@ export class SnowScene {
         a.rotation_angle_z = p.ang;
         // driving in from / out under a covering window: hide the covered part
         if (p.clip && p.on === p.surface) {
-            const l = p.clip[0] - (p.x - p.ax);
-            a.set_clip(l, -200, p.clip[1] - p.clip[0], a.height + 400);
+            const l = Math.max(-400, p.clip[0] - (p.x - p.ax));
+            const r = Math.min(a.width + 400, p.clip[1] - (p.x - p.ax));
+            a.set_clip(l, -200, r - l, a.height + 400);
         } else if (a.has_clip) {
             a.remove_clip();
         }
@@ -953,6 +969,33 @@ export class SnowScene {
             this._grain(lipX, lipY, p.dir * (60 + Math.random() * 140), -60 - Math.random() * 120,
                 0.6 + Math.random() * 0.6, 1, null, 140);
         p.load = 0;
+    }
+
+    // where the bucket's top lip is right now (it pours over this)
+    _lip(p) {
+        const up = p.lift * 16, th = p.tip * 0.9;
+        const dx = 11, dy = -17;
+        const xr = dx * Math.cos(th) - dy * Math.sin(th);
+        const yr = dx * Math.sin(th) + dy * Math.cos(th);
+        return [p.x + p.dir * p.scale * (33 + xr), p.y + p.scale * (-10 - up + yr)];
+    }
+
+    // pour some of the load out over the lip: it drops, it is not flung
+    _pour(p, mass) {
+        p.load = Math.max(0, p.load - mass);
+        p.pourAcc = (p.pourAcc ?? 0) + mass;
+        const [lx, ly] = this._lip(p);
+        while (p.pourAcc > 0.6) {
+            const m = Math.min(p.pourAcc, 1 + Math.random() * 1.8);
+            const ok = this._chunk(lx + p.dir * Math.random() * 3, ly + Math.random() * 3,
+                p.dir * (8 + Math.random() * 16), 10 + Math.random() * 20,
+                2.4 + Math.min(2.6, m * 0.7), p.surface, m);
+            if (!ok) break;               // too many in the air: keep it for the next frame
+            p.pourAcc -= m;
+        }
+        if (Math.random() < 0.5)
+            this._grain(lx, ly, p.dir * (10 + Math.random() * 30), Math.random() * 20,
+                0.6 + Math.random() * 0.5, 1, null, 130);
     }
 
     _spillMound(p, kick) {
@@ -1022,7 +1065,17 @@ export class SnowScene {
             if (atStop) p.x = p.stop;
             const blade = p.x + p.dir * 36 * p.scale;
             this._sweep(p, prevBlade, atStop ? p.edge : blade);
+            if (p.loader) { p.load += p.mound; p.mound = 0; }
             p.y = surfY(s);
+            if (p.loader) {
+                const mark = p.marks[p.loadNo];
+                if (atStop || (p.dir > 0 ? p.x >= mark : p.x <= mark)) {
+                    p.phase = 'curl';
+                    p.pt = 0;
+                }
+                this._placeTruck(p);
+                return;
+            }
             // the odd lump rolls off the top of the heap
             if (p.mound > 10 && Math.random() < dt * 3) {
                 this._chunk(blade + p.dir * 10, p.y - 10 * p.scale - Math.random() * 6,
@@ -1033,6 +1086,63 @@ export class SnowScene {
                 p.phase = p.farOpen ? 'kick' : 'under';
                 p.pt = 0;
             }
+        } else if (p.phase === 'curl') {
+            // bucket full: curl it back so nothing spills, raise it a little
+            const f = Math.min(1, p.pt / 0.45), e = f * f * (3 - 2 * f);
+            p.tip = -0.55 * e;
+            p.lift = 0.35 * e;
+            if (f >= 1) {
+                const atStop = p.dir > 0 ? p.x >= p.stop - 0.5 : p.x <= p.stop + 0.5;
+                p.phase = atStop ? 'pour' : 'carry';
+                p.pt = 0;
+            }
+        } else if (p.phase === 'carry') {
+            // drive the load over to the open edge
+            p.x += p.dir * p.speed * dt;
+            if (p.dir > 0 ? p.x >= p.stop : p.x <= p.stop) { p.x = p.stop; p.phase = 'pour'; p.pt = 0; }
+            p.y = surfY(s);
+        } else if (p.phase === 'pour') {
+            // creep up to the edge, raise the bucket over it and slowly tip it:
+            // the snow pours out of the lip and falls down past the window
+            const t = p.pt, ease = v => v * v * (3 - 2 * v);
+            if (p.load0 === undefined) p.load0 = p.load;
+            if (t < 0.45) {
+                const f = ease(t / 0.45);
+                p.lift = 0.35 + 0.65 * f;
+                p.x = p.stop + p.dir * 8 * p.scale * f;
+            } else if (t < 2.05) {
+                const f = (t - 0.45) / 1.6;
+                p.tip = -0.55 + 1.65 * f;
+                // the load runs out over the lip as the bucket passes level
+                const left = p.load0 * Math.max(0, Math.min(1, 1 - (p.tip + 0.15) / 1.0));
+                if (p.load > left) this._pour(p, p.load - left);
+            } else if (t < 2.6) {
+                if (p.load > 0) this._pour(p, p.load);
+                const f = ease((t - 2.05) / 0.55);
+                p.tip = 1.1 * (1 - f);
+                p.lift = 1 - f;
+                p.x = p.stop + p.dir * 8 * p.scale * (1 - f);
+            } else {
+                p.tip = 0; p.lift = 0; p.x = p.stop; p.load = 0; p.load0 = undefined;
+                if (p.pourAcc > 0) {           // the last dribble lands below the edge
+                    const [lx] = this._lip(p);
+                    if (lx >= 0 && lx < this._W) this._ground.deposit(lx, p.pourAcc);
+                    p.pourAcc = 0;
+                }
+                p.loadNo++;
+                if (p.loadNo < p.marks.length) {
+                    p.phase = 'reverse';
+                    p.backTo = p.marks[p.loadNo - 1] - p.dir * 14 * p.scale;
+                } else {
+                    p.phase = 'drive'; p.on = s; p.clip = null;
+                }
+                p.pt = 0;
+            }
+        } else if (p.phase === 'reverse') {
+            // back up to where the next load starts, bucket down again
+            p.x -= p.dir * p.speed * 1.3 * dt;
+            if (p.dir > 0 ? p.x <= p.backTo : p.x >= p.backTo) { p.x = p.backTo; p.phase = 'push'; p.pt = 0; }
+            p.y = surfY(s);
         } else if (p.phase === 'kick') {
             // one swing of the C-scoop: scoop the heap up, swing it high and
             // fling it out over the open edge, then lower the scoop again
@@ -1216,7 +1326,7 @@ export class SnowScene {
             if (!hit && c.y >= this._H - Math.max(0, g)) { hit = g >= 0 ? this._ground : null; hy = this._H - Math.max(0, g); }
             if (hit || c.y >= this._H || c.x < -50 || c.x > this._W + 50) {
                 if (hit) {
-                    hit.deposit(c.x, c.size * 0.5);
+                    hit.deposit(c.x, c.mass ?? c.size * 0.5);
                     this._puff(c.x, hy, 2 + Math.floor(Math.random() * 2), c.vx);
                 }
                 c.a.destroy();
@@ -1298,7 +1408,7 @@ export class SnowScene {
             windows: this._windows.size,
             groundMean: this._ground.mean.toFixed(1),
             winMeans: [...this._windows.values()].map(r => r.surface.mean.toFixed(1)),
-            plow: this._plow ? Math.round(this._plow.x) : null,
+            plow: this._plow ? `${Math.round(this._plow.x)} ${this._plow.phase} L${(this._plow.load ?? 0).toFixed(0)} #${this._plow.loadNo ?? "-"}` : null,
             gaps: this._gaps.map(g => g.map(Math.round)),
             trees: this._trees.map(t => (t.on ? Math.round(t.x) : null)),
             sleigh: this._flight ? Math.round(this._flight.x) : null,
