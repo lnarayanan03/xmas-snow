@@ -875,7 +875,7 @@ export class SnowScene {
             y: ground || !startOpen ? surface.top : this._panelH - 20,
             vy: 0, ang: 0, on: surface,
             phase: ground || !startOpen ? 'push' : 'drop',
-            pt: 0, speed: ground ? 90 : 70, mound: 0,
+            pt: 0, speed: ground ? 90 : 70, mound: 0, load: 0, lift: 0, tip: 0,
             clip: ground || (openL && openR) ? null : [A, B],
         };
         this._makeTruck(this._plow);
@@ -896,7 +896,7 @@ export class SnowScene {
         const h = p.ay + Math.ceil(10 * sc) + 4;
         p.actor = new St.DrawingArea({ reactive: false, width: 2 * p.ax, height: h });
         p.actor.set_pivot_point(0.5, p.ay / h);
-        paintOnce(p.actor, cr => drawPlow(cr, p.ax, p.ay, p.dir, sc, this._t, p.mound));
+        paintOnce(p.actor, cr => drawPlow(cr, p.ax, p.ay, p.dir, sc, this._t, p.mound, p.lift, p.tip, p.load));
         this._layer.insert_child_above(p.actor, this._surfaceLayer);
         this._placeTruck(p);
     }
@@ -931,12 +931,28 @@ export class SnowScene {
         if (!p || p.ground || p.phase === 'fall' || p.phase === 'drive') return;
         if (p.surface.plow === p) p.surface.plow = null;
         // whatever is in the scoop tumbles out
+        p.mound += p.load; p.load = 0; p.lift = 0; p.tip = 0;
         this._spillMound(p, 0.3);
         p.clip = null;
         p.phase = 'fall';
         p.vy = 0;
         p.from = p.surface;
         p.on = null;
+    }
+
+    // the load leaves the scoop's lip in an arc out past the open edge
+    _throw(p) {
+        const lipX = p.x + p.dir * 44 * p.scale;
+        const lipY = p.y - (24 + 16 * p.lift) * p.scale;
+        const n = Math.min(18, 3 + Math.round(p.load / 4));
+        for (let k = 0; k < n; k++)
+            this._chunk(lipX + p.dir * Math.random() * 6, lipY - Math.random() * 5,
+                p.dir * (110 + Math.random() * 130), -110 - Math.random() * 120,
+                1.8 + Math.random() * 2, p.surface);
+        for (let k = 0; k < 4; k++)
+            this._grain(lipX, lipY, p.dir * (60 + Math.random() * 140), -60 - Math.random() * 120,
+                0.6 + Math.random() * 0.6, 1, null, 140);
+        p.load = 0;
     }
 
     _spillMound(p, kick) {
@@ -1018,12 +1034,33 @@ export class SnowScene {
                 p.pt = 0;
             }
         } else if (p.phase === 'kick') {
-            // a quick shove: the truck lurches forward and flings the heap over the edge
-            const t = p.pt;
-            const lurch = t < 0.18 ? t / 0.18 : Math.max(0, 1 - (t - 0.18) / 0.35);
-            p.x = p.stop + p.dir * 6 * p.scale * lurch;
-            if (t >= 0.18 && p.mound > 0) this._spillMound(p, 1);
-            if (t > 0.7) { p.phase = 'drive'; p.on = s; p.clip = null; }
+            // one swing of the C-scoop: scoop the heap up, swing it high and
+            // fling it out over the open edge, then lower the scoop again
+            const t = p.pt, ease = v => v * v * (3 - 2 * v);
+            if (t < 0.3) {                                   // scoop: curl back under the heap
+                const take = Math.min(p.mound, (p.mound + p.load) * dt / 0.3 + 0.5);
+                p.mound -= take; p.load += take;
+                p.tip = -0.55 * ease(t / 0.3);
+                p.lift = 0.25 * ease(t / 0.3);
+            } else if (t < 0.65) {                           // raise, holding the load
+                p.mound = 0;
+                p.tip = -0.55;
+                p.lift = 0.25 + 0.75 * ease((t - 0.3) / 0.35);
+            } else if (t < 0.8) {                            // flick it forward hard
+                const f = ease((t - 0.65) / 0.15);
+                p.lift = 1;
+                p.tip = -0.55 + 1.5 * f;
+                p.x = p.stop + p.dir * 5 * p.scale * f;      // the truck rocks into the throw
+                if (p.load > 0 && p.tip > 0.1) this._throw(p);
+            } else if (t < 1.3) {                            // settle back down
+                const f = ease((t - 0.8) / 0.5);
+                p.tip = 0.95 * (1 - f);
+                p.lift = 1 - f;
+                p.x = p.stop + p.dir * 5 * p.scale * (1 - f);
+            } else {
+                p.tip = 0; p.lift = 0;
+                p.phase = 'drive'; p.on = s; p.clip = null;
+            }
         } else if (p.phase === 'under') {
             // the far edge is under another window: the heap is shoved in underneath,
             // then the truck backs out the way it came

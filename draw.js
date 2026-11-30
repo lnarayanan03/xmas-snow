@@ -240,14 +240,6 @@ export function drawPlow(cr, x, baseY, dir, s, t, mound, lift = 0, tip = 0, load
     cr.translate(33, -10 - up);
     cr.rotate(tip * 0.9);
     cr.translate(-33, 10);
-    if (load > 0.5) {
-        cr.save();
-        const mh = Math.min(16, 5 + Math.sqrt(load) * 1.4);
-        cr.translate(35, 1);
-        cr.scale(0.6, 1);
-        heap(0, mh);
-        cr.restore();
-    }
     // a curved C-shaped scoop, open towards the snow (like a loader's bucket)
     const cup = new Cairo.LinearGradient(28, 0, 44, 0);
     cup.addColorStopRGBA(0, 0.86, 0.62, 0.05, 1);
@@ -259,6 +251,20 @@ export function drawPlow(cr, x, baseY, dir, s, t, mound, lift = 0, tip = 0, load
     cr.curveTo(34, -2, 37, -1, 43, -1);
     cr.closePath();
     cr.fill();
+    if (load > 0.5) {
+        // snow carried in the cup's hollow, heaped up over its mouth
+        const r = Math.min(10, 5 + Math.sqrt(load) * 0.8);
+        const g = new Cairo.RadialGradient(38, -12, 1, 39, -10, r + 3);
+        g.addColorStopRGBA(0, 1, 1, 1, 1);
+        g.addColorStopRGBA(1, 0.82, 0.88, 0.97, 1);
+        cr.setSource(g);
+        cr.save();
+        cr.translate(39, -11);
+        cr.scale(0.85, 1.2);
+        cr.arc(0, 0, r, 0, 2 * Math.PI);
+        cr.restore();
+        cr.fill();
+    }
     cr.setSource(cup);
     cr.moveTo(44, -27);                       // top lip, curled forward
     cr.curveTo(31, -29, 25, -15, 28.5, -5);   // back of the C

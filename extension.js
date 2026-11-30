@@ -124,7 +124,7 @@ export default class XmasSnowExtension extends Extension {
 
     // Headless self-test: screenshots at a few moments, then a 'done' file.
     _runTest(dir) {
-        const shots = [[10, 'snow'], [11.8, 'push'], [13.0, 'kick'], [13.5, 'fall'], [14.1, 'land'],
+        const shots = [[10, 'snow'], [11.8, 'push'], [12.6, 'scoop'], [13.0, 'raise'], [13.25, 'throw'], [13.7, 'kick'], [14.6, 'land'],
             [15.0, 'drive'], [16.0, 'drop1'], [16.5, 'drop2'], [18.5, 'push2'], [20.5, 'beforeMove'],
             [21.25, 'jolt1'], [21.6, 'jolt2'], [22.4, 'jolt3'], [24, 'after']];
         let placed = false;
