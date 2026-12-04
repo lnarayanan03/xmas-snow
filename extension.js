@@ -98,7 +98,8 @@ export default class XmasSnowExtension extends Extension {
 
         this._enabledId = this._settings.connect('changed::enabled', () => this._sync());
         // start once the shell has settled (panel sizes known)
-        this._startId = GLib.idle_add(GLib.PRIORITY_LOW, () => {
+        // (a timer, not a low-priority idle: a busy shell - e.g. a playing music pill - can starve idles)
+        this._startId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 500, () => {
             this._startId = 0;
             this._sync();
             return GLib.SOURCE_REMOVE;
@@ -106,6 +107,8 @@ export default class XmasSnowExtension extends Extension {
 
         const testDir = GLib.getenv('XMAS_SNOW_TEST');
         if (testDir) this._runTest(testDir);
+        const groundDir = GLib.getenv('XMAS_SNOW_TEST_GROUND');
+        if (groundDir) this._runGroundTest(groundDir);
     }
 
     _sync() {
@@ -135,6 +138,7 @@ export default class XmasSnowExtension extends Extension {
         const win = title => global.get_window_actors().map(a => a.meta_window).find(w => w.get_title() === title);
         this._testId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
             const t = (GLib.get_monotonic_time() - t0) / 1e6;
+            if (t > 3 && Main.overview.visible) Main.overview.hide();
             if (placed === true && t > 5) {
                 placed = 2;   // windows map late sometimes: place them again
                 win('Editor').move_frame(true, 300, 300);
@@ -187,6 +191,43 @@ export default class XmasSnowExtension extends Extension {
                     GLib.file_set_contents(`${dir}/done`, 'ok');
                     return GLib.SOURCE_REMOVE;
                 });
+                this._testId = 0;
+                return GLib.SOURCE_REMOVE;
+            }
+            return GLib.SOURCE_CONTINUE;
+        });
+    }
+
+    // Headless self-test of the ground plough: deep snow, one run, a shot a second.
+    _runGroundTest(dir) {
+        const t0 = GLib.get_monotonic_time();
+        const shooter = new Shell.Screenshot();
+        let sent = false, n = 0, last = 0;
+        this._testId = GLib.timeout_add(GLib.PRIORITY_DEFAULT, 100, () => {
+            const t = (GLib.get_monotonic_time() - t0) / 1e6;
+            const sc = this._scene;
+            if (t > 2 && Main.overview.visible) Main.overview.hide();
+            if (!sent && t > 4 && sc) {
+                sent = true;
+                const g = sc._ground, len = g.h.length;
+                // more snow left of centre, so the middle part goes left
+                for (let i = 0; i < len; i++) g.h[i] = Math.min(g.maxH, 6 + 5 * Math.exp(-(((i / len) - 0.42) ** 2) / 0.01));
+                g.dirty = true;
+                sc.sendPlow(g);
+            }
+            if (sent && t - last >= 1.5) {
+                last = t;
+                const name = `g${String(n++).padStart(2, '0')}`;
+                console.log(`xmas-snow test ${name}: ${JSON.stringify(sc?.stats())}`);
+                const file = Gio.File.new_for_path(`${dir}/${name}.png`);
+                const stream = file.replace(null, false, Gio.FileCreateFlags.NONE, null);
+                shooter.screenshot(false, stream, (o, res) => {
+                    try { o.screenshot_finish(res); } catch (e) { console.error(`xmas-snow test: ${e}`); }
+                    stream.close(null);
+                });
+            }
+            if ((sent && !sc?._plow) || t > 90) {
+                GLib.file_set_contents(`${dir}/done`, 'ok');
                 this._testId = 0;
                 return GLib.SOURCE_REMOVE;
             }

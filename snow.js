@@ -8,17 +8,21 @@ import Meta from 'gi://Meta';
 import St from 'gi://St';
 import * as Main from 'resource:///org/gnome/shell/ui/main.js';
 
-import { drawFlake, drawPile, drawPine, drawPlow, drawLightString, drawSleigh, drawGiftBox } from './draw.js';
+import { drawFlake, drawPile, drawHeap, drawHeapRoll, drawPine, drawPlow, drawLightString, drawSleigh, drawGiftBox } from './draw.js';
 
 const BIN = 4;                 // pile resolution, px
-const WIN_AREA_H = 44;         // drawing room above a window's top edge (plow)
-const GROUND_AREA_H = 64;      // drawing room at the bottom of the screen (plow)
-const WIN_MAX = 6;             // deepest snow on a window, px: a fine dusting
-const GROUND_MAX = 12;         // deepest snow on the ground, px
+const WIN_AREA_H = 54;         // drawing room above a window's top edge (plow)
+const GROUND_AREA_H = 84;      // drawing room at the bottom of the screen (plow)
+const WIN_MAX = 14;            // deepest snow on a window, px
+const GROUND_MAX = 32;         // deepest snow on the ground, px: a real layer that builds up
 const MAX_CHUNKS = 60;
+const MAX_SMOKE = 70;          // exhaust smoke puffs from the working trucks
 const MAX_GRAINS = 90;         // tiny bits: landing puffs, wind-blown surface snow
 
 // a standard normal sample (for the flutter noise)
+// how one landing spreads over its bin and four either side (a soft bell)
+const DEPOSIT_W = [0.08, 0.25, 0.55, 0.85, 1, 0.85, 0.55, 0.25, 0.08];
+
 function gauss() {
     return Math.sqrt(-2 * Math.log(1 - Math.random())) * Math.cos(6.2832 * Math.random());
 }
@@ -34,7 +38,7 @@ const INTENSITY = [
 const DEPTH = [
     { size: [1.0, 1.6], opacity: 70, vy: 20, sway: 4 },
     { size: [1.6, 2.3], opacity: 115, vy: 30, sway: 6 },
-    { size: [2.3, 3.0], opacity: 160, vy: 42, sway: 9 },
+    { size: [2.5, 3.6], opacity: 165, vy: 40, sway: 9 },
 ];
 
 function paintOnce(area, fn) {
@@ -97,28 +101,30 @@ class Surface {
         const n = this.h.length;
         const seg = this.segmentAt(b);
         if (!seg) return;
-        for (let d = -2; d <= 2; d++) {
+        for (let d = -4; d <= 4; d++) {
             const i = b + d;
             if (i < seg[0] || i >= seg[1]) continue;
-            const w = [0.15, 0.5, 1, 0.5, 0.15][d + 2];
-            // snow does not pile as high right at an open edge; where another
-            // window covers it, the pile just runs underneath
+            const w = DEPOSIT_W[d + 4];
+            // at an open edge the layer rounds off over a short shoulder
+            // (where another window covers it, the pile just runs underneath)
             const l = seg[0] === 0 ? i + 1 : 99, r = seg[1] === n ? n - i : 99;
-            const edge = Math.min(l, r) * BIN;
-            const cap = this.maxH * Math.min(1, 0.25 + edge / 60);
-            this.h[i] = Math.min(cap, this.h[i] + mass * w * 0.55);
+            const e = Math.min(1, Math.min(l, r) * BIN / 26);
+            const cap = this.maxH * (0.55 + 0.45 * e * e * (3 - 2 * e));
+            this.h[i] = Math.min(cap, this.h[i] + mass * w * 0.32);
+            if (this.packed) this.packed[i] = 0;
         }
         this.dirty = true;
     }
 
-    // Snow slumps: steep steps slide down to neighbours.
+    // Snow slumps: steep steps slide down to neighbours (a settled layer
+    // is smooth, with only gentle drifts).
     settle() {
         const h = this.h;
         for (let i = 1; i < h.length; i++) {
             if (!this.vis[i] || !this.vis[i - 1]) continue;
             const d = h[i] - h[i - 1];
-            if (Math.abs(d) > 0.6) {
-                const m = (Math.abs(d) - 0.6) * 0.35 * Math.sign(d);
+            if (Math.abs(d) > 0.4) {
+                const m = (Math.abs(d) - 0.4) * 0.3 * Math.sign(d);
                 h[i] -= m;
                 h[i - 1] += m;
             }
@@ -162,11 +168,103 @@ class Surface {
         this.dirty = true;
     }
 
+    // the heap a blade is shoving, as heights over each bin (0 where there is none)
+    heapOverlay() {
+        const H = this.heap;
+        const n = this.h.length;
+        if (!H || !H.n) return null;
+        const out = new Float32Array(n);
+        const rough = new Float32Array(n);
+        const seed = new Int32Array(n).fill(-1);
+        let any = false;
+        for (let i = 0; i < n; i++) {
+            const xc = this.x0 + i * BIN + BIN / 2;
+            const u = (xc - H.x) * H.dir / BIN - 0.5;
+            if (u < -1.2 || u >= H.n) continue;
+            const k = Math.max(0, Math.floor(u)), f = Math.max(0, u - k);
+            const a = H.cols[k], b = k + 1 < H.n ? H.cols[k + 1] : 0;
+            const v = a + (b - a) * f;
+            if (v > 0.05) {
+                out[i] = v; seed[i] = k + H.id * 131; any = true;
+                rough[i] = (H.rough?.[Math.min(H.n - 1, Math.round(u))] ?? 0) * Math.min(1, v / 6);
+            }
+        }
+        return any ? [out, seed, rough] : null;
+    }
+
     _draw(cr) {
         const baseY = this.areaH;
+        const ov = this.heapOverlay();
         // each exposed stretch is its own little pile
-        for (const [a, e] of this.segments())
+        for (const [a, e] of this.segments()) {
             drawPile(cr, this.h.subarray(a, e), BIN, baseY, a * BIN);
+            if (!ov) continue;
+            // the shoved heap: the same soft snow as the layer, a little fuller
+            const g = this.h.subarray(a, e), hp = ov[0].subarray(a, e), rg = ov[2].subarray(a, e);
+            drawHeap(cr, g, hp, rg, BIN, baseY, a * BIN, this.heap.dir);
+        }
+        if (ov) this._drawRoll(cr, baseY);
+    }
+
+    // the heap turning over as it is pushed: lumps ride up the blade, over the
+    // crest and down the round front; faint folds turn on the front face
+    _drawRoll(cr, baseY) {
+        const H = this.heap;
+        if (!H || !(H.h > 2.5)) return;
+        const h = H.h, flat = H.flat ?? 0, R = H.R ?? h, dir = H.dir, roll = H.roll ?? 0;
+        const rbar = (R + h) / 2, P = flat + rbar * Math.PI / 2;
+        const gAt = x => {
+            const b = Math.floor((x - this.x0) / BIN);
+            return b >= 0 && b < this.h.length && this.vis[b] ? this.h[b] : null;
+        };
+        const at = (sp, inset) => {
+            let x, y, nx, ny;
+            if (sp < flat) { x = sp; y = h * (0.84 + 0.16 * Math.sin(sp / Math.max(1, flat) * Math.PI / 2)); nx = 0; ny = 1; }
+            else {
+                const th = Math.min(Math.PI / 2, (sp - flat) / rbar);
+                x = flat + R * Math.sin(th); y = h * Math.cos(th);
+                nx = Math.sin(th); ny = Math.cos(th);
+            }
+            const sx = H.x + dir * (x - nx * inset);
+            const g = gAt(sx);
+            if (g === null) return null;
+            return [sx - this.x0, baseY - g - (y - ny * inset)];
+        };
+        const lumps = [], arcs = [];
+        const gap = Math.max(5, Math.min(9, h * 0.32));
+        const n = Math.ceil(P / gap) + 1;
+        const off = roll % gap;
+        for (let j = 0; j < n; j++) {
+            const sp = j * gap + off;
+            if (sp > P) break;
+            const idx = Math.floor((roll - off) / gap) - j;          // stays with the same lump as it travels
+            const sd = (idx * 7919 + H.id) % 100000;
+            const rr = (1.2 + Math.min(1.8, h * 0.06)) * (0.7 + ((sd * 13) % 10) / 16);
+            const q = at(sp, rr * 0.55);
+            if (!q) continue;
+            // fade in at the blade, out where it meets the ground ahead
+            const fa = Math.min(1, sp / (gap * 1.5)) * Math.min(1, (P - sp) / (gap * 1.2));
+            if (fa <= 0.05) continue;
+            lumps.push({ x: q[0], y: q[1], r: rr, a: fa, seed: sd });
+        }
+        // folds: short arcs on the front face, turning with the roll
+        if (h > 6) {
+            for (let m = 0; m < 3; m++) {
+                const th0 = ((roll / rbar) * 0.9 + m * 0.55) % (Math.PI / 2);
+                const k = 0.55 + 0.17 * m;
+                const pts = [];
+                for (let t = 0; t <= 4; t++) {
+                    const th = Math.min(Math.PI / 2, th0 + t * 0.09);
+                    const x = flat * k + R * k * Math.sin(th), y = h * (1 - k) * 0.5 + h * k * Math.cos(th);
+                    const sx = H.x + dir * x, g = gAt(sx);
+                    if (g === null) break;
+                    pts.push([sx - this.x0, baseY - g - y]);
+                }
+                const fade = Math.sin(Math.min(Math.PI, th0 * 2));
+                if (pts.length > 2) arcs.push({ pts, a: 0.13 * fade });
+            }
+        }
+        drawHeapRoll(cr, lumps, arcs);
     }
 
     destroy() {
@@ -192,13 +290,15 @@ export class SnowScene {
         this._sinceWinPlow = 0;
         // each visit is timed at random, and the truck and the sleigh never turn up
         // together: after either one leaves, nothing new starts for a quiet spell
-        this._groundWait = 70 + Math.random() * 110;
-        this._winWait = 30 + Math.random() * 60;
+        this._groundWait = 200 + Math.random() * 160;
+        this._winWait = 150 + Math.random() * 120;
         this._quiet = 0;
         this._windows = new Map();   // window id -> { surface, rect }
         this._chunks = [];
         this._grains = [];
         this._grainPool = [];
+        this._smoke = [];
+        this._smokePool = [];
         this._breakIn = 8 + Math.random() * 14;   // next lump breaking off a window edge
         this._driftIn = 0;
         this._gifts = [];
@@ -218,6 +318,9 @@ export class SnowScene {
 
         // Panel decoration sits above the top bar but lets clicks through.
         this._panelH = Main.panel.height || 32;
+        // the bar's normal height: the music pill can make the top bar taller for
+        // a while, and the trees and reindeer must not grow with it
+        this._barH = Math.min(this._panelH, 34);
         this._deco = new St.DrawingArea({ reactive: false, x: mon.x, y: mon.y, width: mon.width, height: this._panelH + 16 });
         paintOnce(this._deco, cr => this._drawDeco(cr));
         ui.insert_child_above(this._deco, Main.layoutManager.panelBox);
@@ -225,15 +328,16 @@ export class SnowScene {
         this._trees = [{ x: null, on: false, small: 0 }, { x: null, on: false, small: 0 }];
 
         // reindeer + sleigh: their own small actor that flies across the top bar
-        this._sleighS = this._panelH * 0.85 / 26;
+        // small and quiet: about half the bar's height
+        this._sleighS = this._barH * 0.6 / 26;
         this._sleighW = Math.ceil(150 * this._sleighS) + 8;
         this._sleigh = new St.DrawingArea({ reactive: false, visible: false,
-            width: this._sleighW, height: this._panelH, opacity: 235 });
+            width: this._sleighW, height: this._barH, opacity: 215 });
         paintOnce(this._sleigh, cr => {
             const f = this._flight;
             if (!f) return;
             if (f.dir < 0) { cr.translate(this._sleighW, 0); cr.scale(-1, 1); }
-            drawSleigh(cr, 4, this._panelH * 0.86, this._sleighS, this._t);
+            drawSleigh(cr, 4, this._barH * 0.8, this._sleighS, this._t);
         });
         ui.insert_child_above(this._sleigh, this._deco);
         this._flight = null;
@@ -311,7 +415,7 @@ export class SnowScene {
         }
         if (f.dropAt !== null && Math.abs(f.x + this._sleighW / 2 - f.dropAt) < 8) {
             f.dropAt = null;
-            this.dropGift(f.x + (f.dir > 0 ? 8 : this._sleighW - 16) * this._sleighS, y + this._panelH * 0.7);
+            this.dropGift(f.x + (f.dir > 0 ? 8 : this._sleighW - 16) * this._sleighS, y + this._barH * 0.7);
         }
         if (f.dir > 0 ? f.x >= f.end : f.x <= f.end) this._endFlight();
     }
@@ -423,15 +527,17 @@ export class SnowScene {
             const depth = r < 0.45 ? 0 : r < 0.82 ? 1 : 2;
             const d = DEPTH[depth];
             const size = k * (d.size[0] + Math.random() * (d.size[1] - d.size[0]));
+            const box = Math.ceil(size * 1.25) + 2;     // fluffy flakes spread past their size a little
+            const seed = Math.random() * 1000;
             const area = new St.DrawingArea({
-                reactive: false, width: Math.ceil(size) + 1, height: Math.ceil(size) + 1,
+                reactive: false, width: box, height: box,
                 opacity: Math.round(d.opacity * (0.7 + Math.random() * 0.4)),
             });
-            paintOnce(area, cr => drawFlake(cr, size));
+            paintOnce(area, (cr, w) => drawFlake(cr, size, seed, w));
             this._flakeLayer.add_child(area);
             const vy = d.vy * (0.75 + Math.random() * 0.5);
             const f = {
-                area, size, depth, op: area.opacity,
+                area, size, depth, op: area.opacity, half: box / 2,
                 x: Math.random() * this._W,
                 y: Math.random() * this._H,
                 vy,                                  // its own terminal speed
@@ -486,7 +592,7 @@ export class SnowScene {
             } else {
                 f.y = s.top - h - f.size * 0.3;
                 f.area.opacity = Math.round(f.op * Math.min(1, f.rest / f.restMax * 1.6));
-                f.area.set_position(f.x - f.size / 2, f.y - f.size / 2);
+                f.area.set_position(f.x - f.half, f.y - f.half);
                 return;
             }
         }
@@ -522,7 +628,7 @@ export class SnowScene {
                     f.rest = f.restMax = 0.5 + Math.random() * 1.1;
                     f.on = s;
                     f.y = sy - f.size * 0.3;
-                    f.area.set_position(f.x - f.size / 2, f.y - f.size / 2);
+                    f.area.set_position(f.x - f.half, f.y - f.half);
                     return;
                 }
                 break;
@@ -530,7 +636,7 @@ export class SnowScene {
         }
         if (f.y > this._H + 20 || f.y < -40 || f.x < -150 || f.x > this._W + 150)
             this._respawn(f);
-        f.area.set_position(f.x - f.size / 2, f.y - f.size / 2);
+        f.area.set_position(f.x - f.half, f.y - f.half);
     }
 
     // ---------- grains: the tiniest bits of snow ----------
@@ -555,6 +661,98 @@ export class SnowScene {
         for (let i = 0; i < n; i++)
             this._grain(x, y - 1, vx * 0.3 + (Math.random() - 0.5) * 50, -15 - Math.random() * 35,
                 0.35 + Math.random() * 0.4, Math.random() < 0.5 ? 1 : 1.5, null, 120);
+    }
+
+    // A puff of exhaust smoke (or a soft cloud of snow dust when white):
+    // it rises, swells, drifts with the wind and thins out.
+    _smokePuff(x, y, vx, vy, life, r0, r1, grey, op) {
+        if (this._smoke.length >= MAX_SMOKE) return;
+        let a = this._smokePool.pop();
+        if (!a) {
+            a = new St.Widget({ reactive: false, width: 32, height: 32 });
+            a.set_pivot_point(0.5, 0.5);
+            this._layer.add_child(a);
+        }
+        const g = Math.round(grey * 255);
+        a.style = `border-radius: 16px; background-gradient-direction: radial; ` +
+            `background-gradient-start: rgba(${g},${g},${Math.min(255, g + 8)},0.85); ` +
+            `background-gradient-end: rgba(${g},${g},${Math.min(255, g + 8)},0);`;
+        // under the truck, so it comes out from behind the stack
+        if (this._plow?.actor && this._plow.actor.get_parent() === this._layer)
+            this._layer.set_child_below_sibling(a, this._plow.actor);
+        a.opacity = 0;
+        a.show();
+        this._smoke.push({ a, x, y, vx, vy, life, max: life, r0, r1, op });
+    }
+
+    _stepSmoke(dt) {
+        for (let i = this._smoke.length - 1; i >= 0; i--) {
+            const m = this._smoke[i];
+            m.life -= dt;
+            if (m.life <= 0) {
+                m.a.hide();
+                this._smokePool.push(m.a);
+                this._smoke.splice(i, 1);
+                continue;
+            }
+            const k = 1 - m.life / m.max;              // 0 -> 1 over its life
+            m.vx += (this._windAt(m.x, m.y) * 0.5 - m.vx) * Math.min(1, dt * 1.2);
+            m.vy += (-14 - m.vy) * Math.min(1, dt * 1.5);   // warm: it rises, slows
+            m.x += m.vx * dt;
+            m.y += m.vy * dt;
+            const r = m.r0 + (m.r1 - m.r0) * Math.sqrt(k);
+            m.a.set_scale(r / 16, r / 16);
+            // quick to appear, slow to thin out
+            const o = k < 0.12 ? k / 0.12 : Math.pow(1 - (k - 0.12) / 0.88, 1.6);
+            m.a.opacity = Math.round(m.op * o);
+            m.a.set_position(Math.round(m.x - 16), Math.round(m.y - 16));
+        }
+    }
+
+    // where the exhaust stack's top is now, in screen pixels
+    _stackTop(p) {
+        const [sx, sy] = p.ground ? [-15.5, -57] : [-26, -42];
+        const a = (p.ang + (p.sp ?? 0)) * Math.PI / 180;
+        const lx = sx * p.dir * p.scale, ly = sy * p.scale;
+        return [p.x + lx * Math.cos(a) - ly * Math.sin(a), p.y + (p.bz ?? 0) + lx * Math.sin(a) + ly * Math.cos(a)];
+    }
+
+    // exhaust: a lazy wisp when cruising, thick dark bursts when it works hard
+    _exhaustStep(p, dt) {
+        const big = p.ground ? 1 : 0.65;
+        let rate = 1.2 + 4 * (p.strain ?? 0), grey = 0.62 - 0.22 * (p.strain ?? 0), size = 1;
+        if (p.phase === 'bog') { rate = 16; grey = 0.3; size = 1.25; }
+        else if (p.phase === 'gather') {
+            // revving: the smoke comes in throttle blips
+            const blip = Math.sin(p.pt * Math.PI * 2 * 3.2) > 0.55;
+            rate = blip ? 26 : 3; grey = blip ? 0.24 : 0.45; size = blip ? 1.35 : 1;
+        } else if (p.phase === 'ram') { rate = 18; grey = 0.28; size = 1.3; }
+        else if (p.phase === 'backoff') { rate = 7; grey = 0.45; }
+        p.smokeAcc = (p.smokeAcc ?? 0) + rate * dt;
+        while (p.smokeAcc >= 1) {
+            p.smokeAcc -= 1;
+            const [x, y] = this._stackTop(p);
+            this._smokePuff(x + (Math.random() - 0.5) * 2, y,
+                -p.dir * (p.v ?? 0) * 0.25 + (Math.random() - 0.5) * 12, -30 - Math.random() * 25 * size,
+                (1.1 + Math.random() * 0.9) * (0.8 + 0.4 * size),
+                2.2 * big * size, (9 + Math.random() * 6) * big * size, grey + (Math.random() - 0.5) * 0.06,
+                Math.round((70 + 90 * (1 - grey)) * (p.ground ? 1 : 0.8)));
+        }
+    }
+
+    // the body on its springs: pitch (deg) and bounce (px), kicked by events
+    _chassisStep(p, dt) {
+        const k = 90, c = 7;
+        p.sp = p.sp ?? 0; p.spv = p.spv ?? 0; p.bz = p.bz ?? 0; p.bzv = p.bzv ?? 0;
+        // revving rocks it on its springs; spinning tyres make it hop
+        if (p.phase === 'gather' && Math.sin(p.pt * Math.PI * 2 * 3.2) > 0.9) p.spv += -p.dir * 10 * dt * 60 * 0.05;
+        if (p.phase === 'bog' && Math.random() < dt * 9) { p.bzv -= 6 + Math.random() * 10; p.spv += (Math.random() - 0.5) * 8; }
+        p.spv += (-k * p.sp - c * p.spv) * dt;
+        p.sp += p.spv * dt;
+        p.bzv += (-k * 1.6 * p.bz - c * 1.2 * p.bzv) * dt;
+        p.bz += p.bzv * dt;
+        p.sp = Math.max(-6, Math.min(6, p.sp));
+        p.bz = Math.max(-4, Math.min(3, p.bz));
     }
 
     _stepGrains(dt) {
@@ -838,6 +1036,7 @@ export class SnowScene {
     sendPlow(surface = this._ground, seg = null) {
         if (this._plow) return;
         const ground = surface === this._ground;
+        if (ground) { this._sendGroundPlow(); return; }
         const n = surface.h.length;
         if (!seg) {
             const segs = surface.segments().filter(g => ground || (g[1] - g[0]) * BIN >= 110);
@@ -887,39 +1086,80 @@ export class SnowScene {
             let total = 0;
             for (let i = seg[0]; i < seg[1]; i++) total += Math.max(0, surface.h[i] - 0.5);
             const len = Math.abs(stop - start);
-            const k = total < 30 ? 1 : Math.max(1, Math.min(3, Math.round(len / 200)));
+            const k = total < 30 || len < 60 ? 1 : 3;           // three loads, each carried out and poured
             p.marks = [];
             for (let i = 1; i <= k; i++) p.marks.push(start + (stop - start) * i / k);
             p.loadNo = 0;
             p.loader = true;
+            p.fill = 0;                 // how full the bucket LOOKS (0-1): fills as it digs, empties as it pours
+            p.segFrom = start;
         }
         this._makeTruck(this._plow);
         surface.plow = this._plow;
+        this._heapInit(this._plow);
         if (ground) {
             this._sinceGroundPlow = 0;
-            this._groundWait = 70 + Math.random() * 110;
+            this._groundWait = 200 + Math.random() * 160;
         } else {
             this._sinceWinPlow = 0;
-            this._winWait = 30 + Math.random() * 60;
+            this._winWait = 150 + Math.random() * 120;
         }
+    }
+
+    // The ground is cleared in one pass: the truck comes in from one side
+    // with the blade down, gathers everything and drives off the other side.
+    // It takes turns which side it starts from.
+    _sendGroundPlow() {
+        const surface = this._ground;
+        this._plowSide = -(this._plowSide ?? (Math.random() < 0.5 ? 1 : -1));
+        const dir = this._plowSide;
+        this._plow = {
+            surface, ground: true, scale: 1.05, seg: [0, surface.h.length],
+            dir, x: dir > 0 ? -90 : this._W + 90, y: surface.top,
+            vy: 0, ang: 0, on: surface, phase: 'push', pt: 0, speed: 90,
+            mound: 0, load: 0, lift: 0, tip: 0, flow: 0, clip: null,
+        };
+        this._makeTruck(this._plow);
+        surface.plow = this._plow;
+        this._heapInit(this._plow);
+        this._sinceGroundPlow = 0;
+        this._groundWait = 200 + Math.random() * 160;
     }
 
     _makeTruck(p) {
         const sc = p.scale;
-        p.ax = Math.ceil(100 * sc) + 4;
-        p.ay = Math.ceil(50 * sc) + 4;
+        p.ax = Math.ceil(110 * sc) + 4;
+        p.ay = Math.ceil(66 * sc) + 4;
         const h = p.ay + Math.ceil(10 * sc) + 4;
         p.actor = new St.DrawingArea({ reactive: false, width: 2 * p.ax, height: h });
         p.actor.set_pivot_point(0.5, p.ay / h);
-        paintOnce(p.actor, cr => drawPlow(cr, p.ax, p.ay, p.dir, sc, this._t, p.mound, p.lift, p.tip, p.load));
+        p.lastX ??= p.x;
+        p.roll ??= 0;
+        paintOnce(p.actor, cr => drawPlow(cr, p.ax, p.ay, p.dir, sc, this._t, {
+            kind: p.ground ? 'plow' : 'loader',
+            mound: 0, lift: p.lift, tip: p.tip,
+            flow: 0, rev: !!p.rev, roll: p.roll, strain: p.strain ?? 0,
+            // a window only holds a dusting: the bucket shows how far this load has got
+            load: p.ground ? p.load : (p.fill ?? 0) * 11,
+        }));
         this._layer.insert_child_above(p.actor, this._surfaceLayer);
         this._placeTruck(p);
     }
 
     _placeTruck(p) {
         const a = p.actor;
+        p.roll = (p.roll ?? 0) + (p.x - (p.lastX ?? p.x)) * p.dir / p.scale + (p.spinD ?? 0) / p.scale;
+        p.spinD = 0;
+        p.lastX = p.x;
         a.set_position(Math.round(p.x - p.ax), Math.round(p.y - p.ay));
-        a.rotation_angle_z = p.ang;
+        // straining against the heap: the whole truck shudders
+        // engine vibration: a fast buzz (two frequencies, a touch of noise),
+        // not random jumps; plus the body moving on its springs
+        const sh = p.shake ?? 0, t = this._t;
+        const big = p.ground ? 1 : 0.7;
+        a.translation_x = sh > 0.01 ? (Math.sin(t * 79) * 0.6 + Math.sin(t * 47) * 0.4 + (Math.random() - 0.5) * 0.4) * 1.4 * sh * big : 0;
+        a.translation_y = (sh > 0.01 ? (Math.sin(t * 103) * 0.6 + Math.sin(t * 61 + 1) * 0.4) * 1.1 * sh * big : 0) + (p.bz ?? 0);
+        a.rotation_angle_z = p.ang + (p.sp ?? 0) + (sh > 0.01 ? Math.sin(t * 37) * 0.35 * sh : 0);
         // driving in from / out under a covering window: hide the covered part
         if (p.clip && p.on === p.surface) {
             const l = Math.max(-400, p.clip[0] - (p.x - p.ax));
@@ -936,6 +1176,8 @@ export class SnowScene {
         const p = this._plow;
         if (!p) return;
         if (p.surface.plow === p) { p.surface.plow = null; p.surface.dirty = true; }
+        if (p.heap && this._surfaces.includes(p.surface)) this._heapRelease(p);
+        else if (p.surface.heap === p.heap) p.surface.heap = null;
         p.actor?.destroy();
         this._plow = null;
         this._quiet = Math.max(this._quiet, 15 + Math.random() * 30);
@@ -946,6 +1188,7 @@ export class SnowScene {
         const p = this._plow;
         if (!p || p.ground || p.phase === 'fall' || p.phase === 'drive') return;
         if (p.surface.plow === p) p.surface.plow = null;
+        if (p.heap) this._heapRelease(p);
         // whatever is in the scoop tumbles out
         p.mound += p.load; p.load = 0; p.lift = 0; p.tip = 0;
         this._spillMound(p, 0.3);
@@ -1035,12 +1278,343 @@ export class SnowScene {
         }
     }
 
+    // ---------- the heap in front of the blade ----------
+    // Real snow does not flow off a blade like water: it piles up against it
+    // into a crumbly wedge at the angle snow can stand at, the wedge grows
+    // with every metre, lumps break off its front face and roll ahead, and
+    // once it is as tall as the blade it boils over the ends. The heap lives
+    // on the surface (drawn with the ground's own snow) and stays where it is
+    // if the truck backs off.
+
+    _heapInit(p) {
+        const g = p.ground;
+        p.face = (g ? 52 : 46) * p.scale;                 // blade foot / bucket mouth, ahead of the middle
+        p.bladeH = g ? 36 * p.scale : 20 * p.scale;       // how tall the heap can stand against it
+        p.repose = g ? 3.0 : 2.3;                         // slope it slumps back to per 4-px column
+        p.crit = p.repose * (g ? 2.0 : 1.7);              // packed snow holds steeper than that until a slab breaks
+        p.pack = g ? 0.8 : 0.8;                           // pushed snow packs denser
+        p.heapCap = p.bladeH * p.bladeH / (2 * p.repose) + p.bladeH * 4;
+        const n = g ? 110 : 56;
+        p.heap = { x: p.x + p.dir * p.face, dir: p.dir, cols: new Float32Array(n), rough: new Float32Array(n), n,
+            id: Math.floor(Math.random() * 1e5), t: 0 };
+        p.v = 0; p.strain = 0; p.shake = 0; p.spinD = 0; p.stuckN = 0; p.sinceStuck = 0;
+        // ground: most passes bog down once or twice; the loader only now and then
+        p.stuckPlan = g ? (Math.random() < 0.8 ? (Math.random() < 0.4 ? 2 : 1) : 0) : (Math.random() < 0.35 ? 1 : 0);
+        p.surface.heap = p.heap;
+    }
+
+    _heapMass(p) {
+        let m = 0;
+        for (const v of p.heap.cols) m += v;
+        return m;
+    }
+
+    // snow the blade just scraped up goes in at the foot of the heap
+    _heapAdd(p, m) {
+        const c = p.heap.cols, r = p.heap.rough;
+        m *= p.pack;
+        c[0] += m * 0.6;
+        c[1] += m * 0.4;
+        // fresh snow broken up by the blade: a lumpy surface
+        if (m > 0.05) r[0] = Math.random() < 0.3 ? 0.4 + Math.random() * 2.6 : r[0] * 0.5 + Math.random() * 1.2;
+    }
+
+    // move the heap k columns away from the blade (lumps travel with it)
+    _heapShift(H, k) {
+        const c = H.cols, r = H.rough;
+        for (let i = H.n - 1; i >= 0; i--) {
+            c[i] = i - k >= 0 ? c[i - k] : 0;
+            r[i] = i - k >= 0 ? r[i - k] : Math.random() * 1.5;
+        }
+    }
+
+    _heapStep(p, dt, moving) {
+        const H = p.heap, c = H.cols, s = p.surface;
+        H.t += dt;
+        // The heap is one rounded mass, like a snowball being rolled: as tall
+        // as it can stand against the blade, with a round front that rolls over
+        // the snow ahead. It grows taller, then longer, as it gathers snow.
+        let tip = this._heapShape(p, dt);
+        // more than the blade can hold rolls off the ends as loose powder
+        const over = this._heapMass(p) - p.heapCap * 1.6;
+        if (over > 0) {
+            const lose = Math.min(over, dt * 40);
+            for (let i = 0; i < H.n; i++) c[i] *= 1 - lose / Math.max(1e-3, this._heapMass(p));
+            p.spillAcc = (p.spillAcc ?? 0) + lose;
+            const topY = s.top - (H.h ?? p.bladeH) - Math.max(0, s.heightAt(H.x));
+            while (p.spillAcc > 0.8) {
+                p.spillAcc -= 0.8;
+                this._grain(H.x + p.dir * Math.random() * 8, topY - Math.random() * 3,
+                    p.dir * (10 + Math.random() * 35) * (Math.random() < 0.5 ? 1 : -0.4), -30 - Math.random() * 50,
+                    0.5 + Math.random() * 0.4, 1.5, null, 150);
+            }
+        }
+        // now and then a small lump tumbles off the rolling front, runs ahead
+        // and is gathered up again
+        if (moving && tip > 2 && (p.v ?? 0) > 8 && Math.random() < dt * (p.ground ? 1.4 : 0.6) * Math.min(1, (H.h ?? 0) / 10)) {
+            const k = Math.max(1, tip - 1);
+            const m = Math.min(c[k] * 0.3, p.ground ? 1.2 : 0.5);
+            if (m > 0.15) {
+                const x = H.x + p.dir * (k + 0.5) * BIN;
+                const y = s.top - Math.max(0, s.heightAt(x)) - Math.max(2, c[k] * 0.5);
+                if (this._chunk(x, y, p.dir * ((p.v ?? 0) * 1.1 + 8 + Math.random() * 18), -6 - Math.random() * 14,
+                    (p.ground ? 2 : 1.4) + Math.random(), null, m)) c[k] -= m;
+            }
+        }
+        // powder blown off the crest while it is shoved along
+        if (moving && c[0] > 4 && Math.random() < dt * Math.min(6, (p.v ?? 0) / 20) * (p.ground ? 1 : 0.4)) {
+            const k = Math.floor(Math.random() * Math.max(1, tip));
+            const x = H.x + p.dir * (k + 0.5) * BIN;
+            this._grain(x, s.top - Math.max(0, s.heightAt(x)) - c[k] - 1, p.dir * (20 + Math.random() * 40), -20 - Math.random() * 40,
+                0.4 + Math.random() * 0.4, 1, null, 150);
+        }
+        // the part pushed past the end: off screen, under a covering window, or over an open edge
+        const seg = p.seg;
+        const lo = s.x0 + seg[0] * BIN, hi = s.x0 + seg[1] * BIN;
+        for (let i = 0; i < H.n; i++) {
+            if (c[i] <= 0) continue;
+            const x = H.x + p.dir * (i + 0.5) * BIN;
+            if (x >= lo && x < hi && x > -40 && x < this._W + 40) continue;
+            const m = c[i];
+            c[i] = 0;
+            if (!p.ground && p.farOpen && m > 0.3) {
+                p.edgeAcc = (p.edgeAcc ?? 0) + m;
+                const ex = p.dir > 0 ? hi : lo;
+                while (p.edgeAcc > 0.8) {
+                    const mm = Math.min(p.edgeAcc, 1.4);
+                    if (!this._chunk(ex + p.dir * 2, s.top - 2 - Math.random() * 4, p.dir * (10 + Math.random() * 25), Math.random() * 15,
+                        2 + Math.min(2, mm), s, mm)) break;
+                    p.edgeAcc -= mm;
+                }
+            }
+        }
+        s.dirty = true;
+    }
+
+    // Ease the heap toward a rounded mound of its own mass: flat-topped against
+    // the blade, a round rolling front. Returns the last column with snow.
+    _heapShape(p, dt) {
+        const H = p.heap, c = H.cols;
+        let M = 0;
+        for (let i = 0; i < H.n; i++) M += c[i];
+        if (M < 0.3) { H.h = 0; return 0; }
+        // M = h * (flat + R*pi/4) in column units, with flat = 0.35h, R = 1.15h
+        let h = Math.sqrt(M * BIN / 1.253);
+        let R = 1.15 * h / BIN, flat = 0.35 * h / BIN;
+        if (h > p.bladeH) {
+            h = p.bladeH;
+            R = 1.15 * h / BIN;
+            flat = Math.max(0.35 * h / BIN, M / h - R * Math.PI / 4);
+        }
+        flat = Math.min(flat, H.n - 2 - R);
+        const tgt = H.tgt ??= new Float32Array(H.n);
+        let T = 0;
+        for (let i = 0; i < H.n; i++) {
+            const x = i + 0.5;
+            let v = 0;
+            // the crest leans forward (it is rolling over), the front is round
+            if (x < flat) { const q = x / Math.max(1, flat); v = h * (0.84 + 0.16 * Math.sin(q * Math.PI / 2)); }
+            else {
+                const u = (x - flat) / R;
+                if (u < 1) v = h * Math.pow(1 - u * u, 0.55);
+            }
+            tgt[i] = v; T += v;
+        }
+        const k = T > 0 ? M / T : 0, e = Math.min(1, dt * 9);
+        let S = 0;
+        for (let i = 0; i < H.n; i++) { c[i] += (tgt[i] * k - c[i]) * e; if (c[i] < 0.02) c[i] = 0; S += c[i]; }
+        if (S > 0) for (let i = 0; i < H.n; i++) c[i] *= M / S;      // no snow made or lost by the easing
+        H.h = h; H.flat = flat * BIN; H.R = R * BIN;
+        // fresh lumps are small: the rolling look comes from the lumps drawn on it
+        for (let i = 0; i < H.n; i++) H.rough[i] = Math.min(H.rough[i], 1.1) * (c[i] > 0.5 ? 1 : 0);
+        let tip = 0;
+        for (let i = 0; i < H.n; i++) if (c[i] > 0.6) tip = i;
+        return tip;
+    }
+
+    // drop the heap where it is: it becomes ordinary snow on the surface
+    _heapRelease(p) {
+        const H = p.heap, s = p.surface;
+        if (!H) return;
+        for (let i = 0; i < H.n; i++) {
+            if (H.cols[i] <= 0) continue;
+            const b = Math.floor((H.x + p.dir * (i + 0.5) * BIN - s.x0) / BIN);
+            if (b >= 0 && b < s.h.length && s.vis[b]) s.h[b] += H.cols[i];
+        }
+        H.cols.fill(0);
+        if (s.heap === H) s.heap = null;
+        s.dirty = true;
+    }
+
+    // Shoving it along: slower the bigger it gets; now and then it is too much
+    // and the truck bogs down (see the 'bog' phase).
+    _pushStep(p, dt) {
+        const s = p.surface;
+        const load = Math.min(1, this._heapMass(p) / p.heapCap);
+        const want = p.speed * (1 - (p.ground ? 0.45 : 0.35) * load);
+        p.v += (want - p.v) * Math.min(1, dt * (p.v < want ? 1.6 : 3));
+        const prevFace = p.x + p.dir * p.face;
+        p.x += p.dir * p.v * dt;
+        let atStop = false;
+        if (!p.ground && p.stop !== undefined && (p.dir > 0 ? p.x >= p.stop : p.x <= p.stop)) { p.x = p.stop; atStop = true; }
+        const face = p.x + p.dir * p.face;
+        // the heap has to move with the blade: everything it would overlap is shoved forward
+        const H = p.heap;
+        const shift = (face - H.x) * p.dir / BIN;
+        if (shift > 0) {
+            const k = Math.floor(shift);
+            if (k > 0) {
+                this._heapShift(H, k);
+                // what was pushed out of the first columns is crammed in at the blade
+                H.x += p.dir * k * BIN;
+            }
+        }
+        const before = p.mound;
+        p.mound = 0;
+        this._sweep(p, prevFace, atStop && p.edge !== undefined ? p.edge : face);
+        this._heapAdd(p, p.mound);
+        p.mound = before;
+        H.roll = (H.roll ?? 0) + p.v * dt;          // the mass turns over as it is shoved
+        this._heapStep(p, dt, true);
+        p.strain += (load * 0.7 - p.strain) * Math.min(1, dt * 2);
+        p.ang += (0 - p.ang) * Math.min(1, dt * 4);
+        p.sinceStuck += dt;
+        // too much in front: it bogs down (once or twice a pass, not at the very ends)
+        const inView = p.ground ? (p.x > this._W * 0.12 && p.x < this._W * 0.88) : !atStop;
+        if (p.stuckN < p.stuckPlan && load > 0.85 && p.sinceStuck > 5 && inView && Math.random() < dt * 0.9) {
+            p.phase = 'bog'; p.pt = 0; p.stuckN++;
+        }
+        return atStop;
+    }
+
+    // Bogged down: wheels spin, snow sprays out behind, it shudders. Then it
+    // backs off, gathers itself and hits the heap again, harder.
+    _stuckStep(p, dt) {
+        const s = p.surface, ease = v => v * v * (3 - 2 * v);
+        const wx = this._wheelXs(p);
+        const rear = wx[0];
+        if (p.phase === 'bog') {
+            p.v *= Math.max(0, 1 - dt * 7);
+            p.x += p.dir * p.v * dt;
+            p.spinD += dt * (p.ground ? 260 : 160);        // tyres turning, going nowhere
+            p.shake = 1;
+            p.strain = 1;
+            p.dig = Math.min(p.ground ? 2.5 : 1, (p.dig ?? 0) + dt * 2);
+            if (Math.random() < dt * (p.ground ? 30 : 14))
+                this._grain(rear - p.dir * 4 * p.scale, s.top - 2, -p.dir * (60 + Math.random() * 110), -30 - Math.random() * 70,
+                    0.4 + Math.random() * 0.4, Math.random() < 0.5 ? 1 : 1.5, null, 160);
+            // the heap barely gives
+            this._heapStep(p, dt, false);
+            if (p.pt > (p.ground ? 1.3 : 0.9)) {
+                p.phase = 'backoff'; p.pt = 0; p.backFrom = p.x;
+                p.spv += p.dir * 14;            // the clutch bites in reverse: it nods
+            }
+        } else if (p.phase === 'backoff') {
+            // reverse out, blade up a touch; the heap stays where it is
+            p.shake = Math.max(0, p.shake - dt * 4);
+            p.dig = Math.max(0, (p.dig ?? 0) - dt * 3);
+            const dist = (p.ground ? 46 : 26) * p.scale;
+            const f = Math.min(1, Math.abs(p.x - p.backFrom) / dist);
+            p.v = -(p.ground ? 70 : 45) * Math.sin(Math.PI * Math.max(0.12, Math.min(0.95, f)));
+            p.x += p.dir * p.v * dt;
+            p.lift = 0.25 * Math.sin(Math.PI * f);
+            p.ang += (0 - p.ang) * Math.min(1, dt * 5);
+            p.strain = 0.4;
+            this._heapStep(p, dt, false);
+            if (f >= 0.97 || p.pt > 2.5) { p.phase = 'gather'; p.pt = 0; p.v = 0; }
+        } else if (p.phase === 'gather') {
+            // a breath, revving
+            p.strain = 1;
+            p.lift *= Math.max(0, 1 - dt * 6);
+            // revving: the buzz swells with each throttle blip
+            p.shake = Math.sin(p.pt * Math.PI * 2 * 3.2) > 0.55 ? 0.9 : 0.4;
+            this._heapStep(p, dt, false);
+            if (p.pt > (p.ground ? 0.9 : 0.7)) {
+                p.phase = 'ram'; p.pt = 0; p.lift = 0;
+                // full throttle: it squats on its rear wheels and belches smoke
+                p.spv += -p.dir * 26;
+                p.bzv += 8;
+                const [x, y] = this._stackTop(p);
+                const big = p.ground ? 1 : 0.65;
+                for (let j = 0; j < (p.ground ? 7 : 4); j++)
+                    this._smokePuff(x + (Math.random() - 0.5) * 4, y - j * 2, -p.dir * 10 + (Math.random() - 0.5) * 20, -40 - Math.random() * 40,
+                        1.6 + Math.random() * 0.8, 3 * big, (13 + Math.random() * 8) * big, 0.2 + Math.random() * 0.08, 190);
+            }
+        } else if (p.phase === 'ram') {
+            // full power at it
+            p.shake = 0.55;
+            p.strain = 1;
+            p.v = Math.min(p.speed * 2.1, p.v + (p.ground ? 420 : 300) * dt);
+            p.x += p.dir * p.v * dt;
+            const face = p.x + p.dir * p.face;
+            this._heapStep(p, dt, false);
+            if ((face - p.heap.x) * p.dir >= 0) this._impact(p);
+        }
+    }
+
+    // the blade hits the heap at speed: it lurches forward and bursts
+    _impact(p) {
+        const H = p.heap, c = H.cols, s = p.surface;
+        const k = (p.ground ? 4 : 3) + Math.floor(Math.random() * 3);
+        this._heapShift(H, k);
+        H.x = p.x + p.dir * p.face;
+        H.roll = (H.roll ?? 0) + k * BIN * 1.5;
+        // a good part bursts out to the sides and over the top
+        let crest = 0;
+        for (let i = 0; i < H.n; i++) crest = Math.max(crest, c[i]);
+        const lost = 0.15;
+        for (let i = 0; i < H.n; i++) c[i] *= 1 - lost;
+        const n = p.ground ? 14 : 6;
+        for (let j = 0; j < n; j++) {
+            const i = k + Math.floor(Math.random() * 6);
+            const x = H.x + p.dir * (i + 0.5) * BIN;
+            const y = s.top - Math.max(0, s.heightAt(x)) - crest * (0.6 + Math.random() * 0.4);
+            const m = Math.min(c[i] * 0.25, p.ground ? 1.6 : 0.6);
+            if (this._chunk(x, y, p.dir * (40 + Math.random() * 120) * (Math.random() < 0.8 ? 1 : -0.3), -60 - Math.random() * 120,
+                (p.ground ? 2.4 : 1.6) + Math.random() * 2, null, m > 0.2 ? m : null) && m > 0.2) c[i] -= m;
+        }
+        const topY = s.top - crest;
+        for (let j = 0; j < (p.ground ? 22 : 9); j++)
+            this._grain(H.x + p.dir * Math.random() * 30, topY - Math.random() * 6, (Math.random() - 0.3) * p.dir * 160,
+                -50 - Math.random() * 120, 0.5 + Math.random() * 0.6, Math.random() < 0.5 ? 1 : 2, null, 180);
+        // the truck lurches: nose up, then it carries on, slowed
+        p.ang = -p.dir * (p.ground ? 3.2 : 2.2);
+        // the jolt goes through the body: nose kicks up, it bounces and settles
+        p.spv += -p.dir * (p.ground ? 45 : 30);
+        p.bzv -= p.ground ? 30 : 18;
+        // a soft cloud of snow dust where it hit
+        for (let j = 0; j < (p.ground ? 7 : 4); j++)
+            this._smokePuff(H.x + p.dir * Math.random() * 24, topY - Math.random() * 8,
+                p.dir * (20 + Math.random() * 50), -20 - Math.random() * 30, 1.2 + Math.random() * 0.8,
+                3, (p.ground ? 16 : 10) + Math.random() * 8, 0.97, 120);
+        p.v = p.speed * 0.45;
+        p.shake = 1;
+        p.dig = 0;
+        p.phase = 'push';
+        p.pt = 0;
+        p.sinceStuck = 0;
+        s.dirty = true;
+    }
+
     _stepPlow(dt) {
         const p = this._plow;
         if (!p) return;
         const s = p.surface;
         p.pt += dt;
-        const surfY = sf => sf.top - Math.min(3, Math.max(0, sf.heightAt(p.x)) * 0.4);
+        this._chassisStep(p, dt);
+        if (p.phase !== 'drop' && p.actor) this._exhaustStep(p, dt);
+        const surfY = sf => {
+            let h = 0;
+            for (const wx of this._wheelXs(p)) h += Math.max(0, sf.heightAt(wx));
+            // the big truck sinks well into the snow; the little loader barely sits in it
+            const sink = p.ground ? Math.min(7, h / this._wheelXs(p).length) : Math.min(2, h / this._wheelXs(p).length * 0.35);
+            return sf.top - sink;
+        };
+
+        p.flow = 0;
+        p.rev = p.phase === 'reverse' || p.phase === 'back' || p.phase === 'backoff';
+        if (p.phase !== 'bog' && p.phase !== 'gather') p.shake = Math.max(0, (p.shake ?? 0) - dt * 3);
+        if (!['push', 'bog', 'backoff', 'gather', 'ram'].includes(p.phase)) p.strain = Math.max(0, (p.strain ?? 0) - dt);
 
         if (p.phase === 'drop') {
             // lowered in from above: falls onto the window, bounces once, settles
@@ -1051,79 +1625,127 @@ export class SnowScene {
                 p.y = s.top;
                 if (p.vy > 160) {
                     p.vy = -p.vy * 0.22;
-                    this._puff(p.x - 20 * p.scale, s.top, 3);
-                    this._puff(p.x + 20 * p.scale, s.top, 3);
+                    this._puff(p.x - 20 * p.scale, s.top, 1);
+                    this._puff(p.x + 20 * p.scale, s.top, 1);
                 } else {
                     p.vy = 0;
                     p.phase = 'push';
                 }
             }
         } else if (p.phase === 'push') {
-            const prevBlade = p.x + p.dir * 36 * p.scale;
-            p.x += p.dir * p.speed * dt;
-            const atStop = !p.ground && (p.dir > 0 ? p.x >= p.stop : p.x <= p.stop);
-            if (atStop) p.x = p.stop;
-            const blade = p.x + p.dir * 36 * p.scale;
-            this._sweep(p, prevBlade, atStop ? p.edge : blade);
-            if (p.loader) { p.load += p.mound; p.mound = 0; }
-            p.y = surfY(s);
+            const atStop = this._pushStep(p, dt);
+            p.y = surfY(s) + (p.dig ?? 0);
             if (p.loader) {
                 const mark = p.marks[p.loadNo];
-                if (atStop || (p.dir > 0 ? p.x >= mark : p.x <= mark)) {
+                // bucket flat on the surface, nose dipped a touch into the snow
+                p.tip += (0.07 - p.tip) * Math.min(1, dt * 6);
+                p.lift += (0 - p.lift) * Math.min(1, dt * 6);
+                // a little of what it gathers is already riding in the bucket
+                // (it fills as it bites in: the heap in front feeds the bucket, never
+                // drains it while still digging)
+                p.fill = Math.max(p.fill, p.fill + (Math.min(0.6, 0.08 + this._heapMass(p) / p.heapCap * 0.6) - p.fill) * Math.min(1, dt * 2));
+                if (p.phase === 'push' && (atStop || (p.dir > 0 ? p.x >= mark : p.x <= mark))) {
                     p.phase = 'curl';
                     p.pt = 0;
+                    p.curlM = this._heapMass(p);
+                    p.load = p.curlM;
                 }
                 this._placeTruck(p);
                 return;
             }
-            // the odd lump rolls off the top of the heap
-            if (p.mound > 10 && Math.random() < dt * 3) {
-                this._chunk(blade + p.dir * 10, p.y - 10 * p.scale - Math.random() * 6,
-                    p.dir * (20 + Math.random() * 30), -30 - Math.random() * 40, 2 + Math.random() * 1.5, s);
-            }
             if (p.ground && (p.dir > 0 ? p.x > this._W + 90 : p.x < -90)) { this._endPlow(); return; }
-            if (atStop) {
+            if (atStop && p.phase === 'push') {
                 p.phase = p.farOpen ? 'kick' : 'under';
                 p.pt = 0;
+                // what is in front goes with it
+                p.mound += this._heapMass(p);
+                p.heap.cols.fill(0);
             }
+        } else if (p.phase === 'bog' || p.phase === 'backoff' || p.phase === 'gather' || p.phase === 'ram') {
+            this._stuckStep(p, dt);
+            p.y = surfY(s) + (p.dig ?? 0);
         } else if (p.phase === 'curl') {
             // bucket full: curl it back so nothing spills, raise it a little
-            const f = Math.min(1, p.pt / 0.45), e = f * f * (3 - 2 * f);
-            p.tip = -0.55 * e;
+            const f = Math.min(1, p.pt / 0.6), e = f * f * (3 - 2 * f);
+            if (p.tip0 === undefined) p.tip0 = p.tip;
+            p.tip = p.tip0 + (-0.55 - p.tip0) * e;
             p.lift = 0.35 * e;
+            // the heap in front is scooped in: it shrinks as the bucket fills
+            if (p.heap) {
+                const keep = 1 - e;
+                for (let i = 0; i < p.heap.n; i++) p.heap.cols[i] = Math.min(p.heap.cols[i], (p.heap.cols0 ??= Float32Array.from(p.heap.cols))[i] * keep);
+                s.dirty = true;
+                const want = Math.max(p.fill, Math.min(1.1, 0.45 + (p.curlM ?? 0) / p.heapCap * 0.75));
+                p.fill = Math.max(p.fill, p.fill + (want - p.fill) * e * Math.min(1, dt * 8));
+                if (f >= 1) { p.heap.cols.fill(0); p.heap.cols0 = undefined; }
+            }
+            // the weight comes up: the loader sits back on its rear wheels for a moment
+            p.ang = -p.dir * 2.2 * Math.sin(Math.PI * f);
+            if (f >= 1) p.tip0 = undefined;
             if (f >= 1) {
                 const atStop = p.dir > 0 ? p.x >= p.stop - 0.5 : p.x <= p.stop + 0.5;
                 p.phase = atStop ? 'pour' : 'carry';
                 p.pt = 0;
             }
         } else if (p.phase === 'carry') {
-            // drive the load over to the open edge
-            p.x += p.dir * p.speed * dt;
+            // drive the load over to the open edge, a little slower with it held up
+            p.x += p.dir * p.speed * 0.8 * dt;
+            p.ang = p.dir * 0.5 * Math.sin(p.pt * 9) * Math.min(1, p.pt * 2);    // gentle bob of the full bucket
             if (p.dir > 0 ? p.x >= p.stop : p.x <= p.stop) { p.x = p.stop; p.phase = 'pour'; p.pt = 0; }
             p.y = surfY(s);
         } else if (p.phase === 'pour') {
             // creep up to the edge, raise the bucket over it and slowly tip it:
             // the snow pours out of the lip and falls down past the window
             const t = p.pt, ease = v => v * v * (3 - 2 * v);
-            if (p.load0 === undefined) p.load0 = p.load;
-            if (t < 0.45) {
-                const f = ease(t / 0.45);
+            if (p.load0 === undefined) { p.load0 = p.load; p.fill0 = p.fill ?? 0; }
+            if (t < 0.6) {
+                const f = ease(t / 0.6);
                 p.lift = 0.35 + 0.65 * f;
                 p.x = p.stop + p.dir * 8 * p.scale * f;
-            } else if (t < 2.05) {
-                const f = (t - 0.45) / 1.6;
-                p.tip = -0.55 + 1.65 * f;
+                p.ang *= Math.max(0, 1 - dt * 8);
+            } else if (t < 2.4) {
+                // tip slowly; it speeds up a little once the snow starts sliding
+                const f = (t - 0.6) / 1.8, g = f < 0.5 ? f * 0.8 : 0.4 + (f - 0.5) * 1.2;
+                p.tip = -0.55 + 1.65 * g;
+                // the weight goes forward as it tips: the nose dips, then lifts as it empties
+                p.ang = p.dir * 1.6 * Math.sin(Math.PI * Math.min(1, f * 1.2));
+                // what you see in the bucket runs out with the load
+                const runOut = Math.max(0, Math.min(1, (p.tip + 0.15) / 1.0));
+                if (p.loader) p.fill = p.fill0 * (1 - runOut);
                 // the load runs out over the lip as the bucket passes level
                 const left = p.load0 * Math.max(0, Math.min(1, 1 - (p.tip + 0.15) / 1.0));
                 if (p.load > left) this._pour(p, p.load - left);
-            } else if (t < 2.6) {
+                // the visible stream of snow running over the lip: as thick as the bucket looked full,
+                // strongest in the middle of the tip, a dribble at the start and the end
+                if ((p.fill0 ?? 0) > 0.05 && p.tip > -0.3 && p.tip < 1.0) {
+                    const [lx, ly] = this._lip(p);
+                    const k = Math.sin(Math.PI * Math.max(0, Math.min(1, (p.tip + 0.3) / 1.3)));
+                    const rate = (4 + 34 * p.fill0) * k;
+                    // a short curtain: lumps leave the lip one after another, not all at once
+                    p.streamAcc = (p.streamAcc ?? 0) + rate * dt;
+                    while (p.streamAcc >= 1) {
+                        p.streamAcc -= 1;
+                        const big = Math.random() < 0.3;
+                        this._chunk(lx + p.dir * (Math.random() * 4 - 1), ly + Math.random() * 3,
+                            p.dir * (5 + Math.random() * 16), 8 + Math.random() * 22,
+                            (big ? 3.2 : 2) + Math.random() * 1.4, p.surface);
+                    }
+                    for (let j = 0; j < 3; j++)
+                        if (Math.random() < dt * 26 * k) this._grain(lx, ly, p.dir * (4 + Math.random() * 26), 4 + Math.random() * 26, 0.6 + Math.random() * 0.5, 1, null, 150);
+                }
+            } else if (t < 3.1) {
                 if (p.load > 0) this._pour(p, p.load);
-                const f = ease((t - 2.05) / 0.55);
-                p.tip = 1.1 * (1 - f);
+                if (p.loader) p.fill = 0;
+                p.ang *= Math.max(0, 1 - dt * 6);
+                // a last shake of the empty bucket
+                const sh = (t - 2.4) < 0.18 ? Math.sin((t - 2.4) * 70) * 0.06 : 0;
+                const f = ease((t - 2.4) / 0.7);
+                p.tip = 1.1 * (1 - f) + sh;
                 p.lift = 1 - f;
                 p.x = p.stop + p.dir * 8 * p.scale * (1 - f);
             } else {
-                p.tip = 0; p.lift = 0; p.x = p.stop; p.load = 0; p.load0 = undefined;
+                p.tip = 0; p.lift = 0; p.x = p.stop; p.load = 0; p.load0 = undefined; p.ang = 0;
+                p.fill = 0; p.fill0 = undefined; p.streamAcc = 0;
                 if (p.pourAcc > 0) {           // the last dribble lands below the edge
                     const [lx] = this._lip(p);
                     if (lx >= 0 && lx < this._W) this._ground.deposit(lx, p.pourAcc);
@@ -1141,7 +1763,11 @@ export class SnowScene {
         } else if (p.phase === 'reverse') {
             // back up to where the next load starts, bucket down again
             p.x -= p.dir * p.speed * 1.3 * dt;
-            if (p.dir > 0 ? p.x <= p.backTo : p.x >= p.backTo) { p.x = p.backTo; p.phase = 'push'; p.pt = 0; }
+            p.ang *= Math.max(0, 1 - dt * 6);
+            if (p.dir > 0 ? p.x <= p.backTo : p.x >= p.backTo) {
+                p.x = p.backTo; p.phase = 'push'; p.pt = 0; p.segFrom = p.x; p.v = 0;
+                p.heap.x = p.x + p.dir * p.face;
+            }
             p.y = surfY(s);
         } else if (p.phase === 'kick') {
             // one swing of the C-scoop: scoop the heap up, swing it high and
@@ -1209,13 +1835,40 @@ export class SnowScene {
                 p.phase = 'drive';
                 p.speed = 110;
                 p.vy = 0;
-                this._puff(p.x, ly, 4, p.dir * 40);
-                this._puff(p.x - p.dir * 25 * p.scale, ly, 3);
+                // the little loader is light: a soft puff, not a splash
+                this._puff(p.x, ly, p.ground ? 4 : 2, p.dir * 30);
+                this._puff(p.x - p.dir * 25 * p.scale, ly, p.ground ? 3 : 1);
             } else if (p.y > this._H + 120) { this._endPlow(); return; }
         }
         // gone off the side of the screen: done
         if (p.x < -140 || p.x > this._W + 140) { this._endPlow(); return; }
+        if (p.on && p.phase !== 'fall' && p.phase !== 'drop') this._press(p.on, p);
         this._placeTruck(p);
+    }
+
+    // screen x of each tyre
+    _wheelXs(p) {
+        const xs = p.ground ? [-46, -31, 23] : [-24, 13];
+        return xs.map(wx => p.x + p.dir * wx * p.scale);
+    }
+
+    // the truck's weight packs the snow under its tyres down into tracks
+    _press(s, p) {
+        if (!s.packed || s.packed.length !== s.h.length) s.packed = new Uint8Array(s.h.length);
+        // the heavy plough truck packs deep tracks; the little loader only leaves a light print
+        const half = (p.ground ? 6 : 4) * p.scale;
+        const keep = p.ground ? 0.3 : 0.8, minH = p.ground ? 1 : 1.6;
+        for (const cx of this._wheelXs(p)) {
+            for (let x = cx - half; x <= cx + half; x += BIN) {
+                const i = Math.floor((x - s.x0) / BIN);
+                if (i < 0 || i >= s.h.length || !s.vis[i] || s.packed[i]) continue;
+                s.packed[i] = 1;
+                if (s.h[i] > minH) {
+                    s.h[i] = 0.6 + (s.h[i] - 0.6) * keep;
+                    s.dirty = true;
+                }
+            }
+        }
     }
 
     // ---------- panel decoration ----------
@@ -1236,7 +1889,7 @@ export class SnowScene {
         // Trees stay put while panel items (live CPU/net text, music titles)
         // change width; a tree only moves if an item would touch it, and only
         // hides if its gap stays too narrow for over a second.
-        const half = this._panelH * 0.62 * 0.38 + 6;
+        const half = this._barH * 0.62 * 0.38 + 6;
         this._gaps.forEach(([a, b], k) => {
             const tr = this._trees[k];
             const fits = b - a >= 2 * half;
@@ -1253,7 +1906,7 @@ export class SnowScene {
 
     _drawDeco(cr) {
         if (!this._settings.get_boolean('panel-trees')) return;
-        const ph = this._panelH;
+        const ph = this._barH;
         this._trees.forEach((tr, k) => {
             if (!tr.on) return;
             cr.pushGroup();
@@ -1336,6 +1989,7 @@ export class SnowScene {
             c.a.set_position(c.x - c.size / 2, c.y - c.size / 2);
         }
         this._stepGrains(dt);
+        this._stepSmoke(dt);
 
         // wind reworks the snow that is down; edges give way now and then
         this._driftIn -= dt;
@@ -1354,7 +2008,8 @@ export class SnowScene {
         this._sinceWinPlow += dt * this._fast;
         this._quiet = Math.max(0, this._quiet - dt);
         if (!this._plow && !this._flight && this._quiet <= 0) {
-            if (this._sinceGroundPlow > this._groundWait && this._ground.mean > 6)
+            const gm = this._ground.mean;
+            if (this._sinceGroundPlow > this._groundWait && (gm > 18 || (gm > 10 && this._sinceGroundPlow > this._groundWait * 2)))
                 this.sendPlow(this._ground);
             else if (this._sinceWinPlow > this._winWait) {
                 // the deepest exposed stretch of any window
@@ -1364,7 +2019,7 @@ export class SnowScene {
                     for (const g of s.segments()) {
                         if ((g[1] - g[0]) * BIN < 110) continue;
                         const m = s.segMean(g);
-                        if (m > 2.5 && (!best || m > best.m)) best = { s, g, m };
+                        if (m > 7 && (!best || m > best.m)) best = { s, g, m };
                     }
                 }
                 if (best) this.sendPlow(best.s, best.g);
@@ -1433,6 +2088,8 @@ export class SnowScene {
         this._chunks = [];
         this._grains = [];
         this._grainPool = [];
+        this._smoke = [];
+        this._smokePool = [];
         this._flakes = [];
     }
 }
