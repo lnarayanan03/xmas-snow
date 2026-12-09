@@ -1606,9 +1606,17 @@ export class SnowScene {
         const surfY = sf => {
             let h = 0;
             for (const wx of this._wheelXs(p)) h += Math.max(0, sf.heightAt(wx));
-            // the big truck sinks well into the snow; the little loader barely sits in it
-            const sink = p.ground ? Math.min(7, h / this._wheelXs(p).length) : Math.min(2, h / this._wheelXs(p).length * 0.35);
-            return sf.top - sink;
+            h /= this._wheelXs(p).length;
+            // the big truck sinks well into the snow; the little loader is light:
+            // it rides up on top of the snow, its tyres only pressing in a touch
+            if (p.ground) return sf.top - Math.min(7, h);
+            return sf.top - Math.max(0, h - Math.min(1.5, h * 0.1));
+        };
+        // the loader tilts as it climbs over the snow (front tyre higher = nose up)
+        const slope = sf => {
+            const [r, f] = this._wheelXs(p);
+            const hr = Math.max(0, sf.heightAt(r)), hf = Math.max(0, sf.heightAt(f));
+            return -p.dir * Math.atan2(hf - hr, 37 * p.scale) * 180 / Math.PI;
         };
 
         p.flow = 0;
@@ -1621,12 +1629,14 @@ export class SnowScene {
             const prev = p.y;
             p.vy += 900 * dt;
             p.y += p.vy * dt;
-            if (prev <= s.top && p.y >= s.top) {
-                p.y = s.top;
+            // it lands ON the snow (light: the snow holds it up)
+            const land = surfY(s);
+            if (prev <= land && p.y >= land) {
+                p.y = land;
                 if (p.vy > 160) {
                     p.vy = -p.vy * 0.22;
-                    this._puff(p.x - 20 * p.scale, s.top, 1);
-                    this._puff(p.x + 20 * p.scale, s.top, 1);
+                    this._puff(p.x - 20 * p.scale, land, 1);
+                    this._puff(p.x + 20 * p.scale, land, 1);
                 } else {
                     p.vy = 0;
                     p.phase = 'push';
@@ -1810,7 +1820,7 @@ export class SnowScene {
             // rolling along whatever it is on; past the end it tips off and falls
             const on = p.on;
             p.x += p.dir * p.speed * dt;
-            p.ang += (0 - p.ang) * Math.min(1, dt * 8);
+            p.ang += ((p.ground ? 0 : slope(on)) - p.ang) * Math.min(1, dt * 8);
             const front = p.x - p.dir * 10 * p.scale;   // tips once its middle is over the edge
             if (on !== this._ground && (front < on.x0 || front >= on.x0 + on.width ||
                 !this._surfaces.includes(on))) {
@@ -1857,7 +1867,8 @@ export class SnowScene {
         if (!s.packed || s.packed.length !== s.h.length) s.packed = new Uint8Array(s.h.length);
         // the heavy plough truck packs deep tracks; the little loader only leaves a light print
         const half = (p.ground ? 6 : 4) * p.scale;
-        const keep = p.ground ? 0.3 : 0.8, minH = p.ground ? 1 : 1.6;
+        // (the loader rides on top: just a faint print, the snow stays tall)
+        const keep = p.ground ? 0.3 : 0.94, minH = p.ground ? 1 : 2.5;
         for (const cx of this._wheelXs(p)) {
             for (let x = cx - half; x <= cx + half; x += BIN) {
                 const i = Math.floor((x - s.x0) / BIN);
